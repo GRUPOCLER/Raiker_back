@@ -3,7 +3,7 @@ from zoneinfo import ZoneInfo
 from decimal import Decimal
 from sqlalchemy import select, update, text
 from sqlalchemy.ext.asyncio import AsyncSession
-from .models import Contador, Margen, Solicitud, Bitacora, Producto
+from .models import Contador, Margen, Solicitud, Bitacora, Producto, Preautorizado
 
 MX = ZoneInfo("America/Mexico_City")
 
@@ -56,3 +56,29 @@ async def vencer(db: AsyncSession) -> int:
     if ids:
         await db.commit()
     return len(ids)
+
+
+async def evaluar_preautorizado(db: AsyncSession, partidas, descuento) -> dict:
+    """Monto maximo preautorizado (SKU > familia > grupo, vigentes hoy) y si el descuento pedido cae dentro."""
+    hoy = ahora().date()
+    reglas = [r for r in (await db.execute(select(Preautorizado).where(Preautorizado.activo))).scalars()
+              if (r.desde is None or r.desde <= hoy) and (r.hasta is None or r.hasta >= hoy)]
+    def mejor(p):
+        for tipo, valor in (("sku", p.sku), ("familia", p.familia), ("grupo", p.grupo)):
+            c = [r for r in reglas if r.tipo == tipo and r.clave == valor]
+            if c:
+                return max(c, key=lambda r: r.pct)
+        return None
+    maximo, detalle = Decimal(0), []
+    for p in partidas:
+        r = mejor(p)
+        pct = Decimal(r.pct) if r else Decimal(0)
+        maximo += Decimal(str(p.cantidad)) * Decimal(str(p.precio)) * pct / 100
+        detalle.append({"sku": p.sku, "pct": float(pct), "regla": r.nombre if r else None})
+    maximo = maximo.quantize(Decimal("0.01"))
+    lim = await limite_monto(db, partidas)
+    d = Decimal(str(descuento))
+    dentro = maximo > 0 and d <= maximo
+    topado = dentro and lim is not None and d > lim
+    return {"maximo": float(maximo), "aplica": bool(dentro and not topado), "excede_margen": bool(topado),
+            "limite_margen": float(lim) if lim is not None else None, "detalle": detalle}

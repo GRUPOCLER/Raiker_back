@@ -56,6 +56,19 @@ class Margen(Base):
     descuento_max_pct: Mapped[float] = mapped_column(Numeric(5, 2))
 
 
+class Preautorizado(Base):
+    """Descuento preautorizado: si lo pedido cae dentro, la solicitud nace autorizada."""
+    __tablename__ = "preautorizados"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    nombre: Mapped[str] = mapped_column(String(120))
+    tipo: Mapped[str] = mapped_column(String(10))  # sku | familia | grupo
+    clave: Mapped[str] = mapped_column(String(80))
+    pct: Mapped[float] = mapped_column(Numeric(5, 2))
+    desde: Mapped[date | None] = mapped_column(Date, nullable=True)
+    hasta: Mapped[date | None] = mapped_column(Date, nullable=True)
+    activo: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
 class Contador(Base):
     __tablename__ = "contadores"
     nombre: Mapped[str] = mapped_column(String(30), primary_key=True)
@@ -73,7 +86,9 @@ class Solicitud(Base):
     telefono: Mapped[str] = mapped_column(String(30))
     correo: Mapped[str | None] = mapped_column(String(160), nullable=True)
     rfc: Mapped[str | None] = mapped_column(String(20), nullable=True)
-    ciudad: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    ciudad: Mapped[str | None] = mapped_column(String(80), nullable=True)  # en desuso: se reemplazo por cp
+    cp: Mapped[str | None] = mapped_column(String(5), nullable=True)
+    preautorizada: Mapped[bool] = mapped_column(Boolean, default=False)
     comentario: Mapped[str | None] = mapped_column(Text, nullable=True)
     total: Mapped[float] = mapped_column(Numeric(14, 2))
     descuento_sugerido: Mapped[float] = mapped_column(Numeric(14, 2))

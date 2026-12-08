@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .database import get_db
 from .models import Solicitud, Partida, Bitacora, Usuario, Sucursal, Producto
 from .seguridad import usuario_actual, exigir
-from .servicios import siguiente_folio, limite_monto, registrar, vencer, ahora, fin_del_dia
+from .servicios import siguiente_folio, limite_monto, registrar, vencer, ahora, fin_del_dia, evaluar_preautorizado
 
 router = APIRouter(prefix="/api", tags=["solicitudes"])
 D = Decimal
@@ -26,7 +26,7 @@ class SolicitudIn(BaseModel):
     telefono: str
     correo: str | None = None
     rfc: str | None = None
-    ciudad: str | None = None
+    cp: str
     comentario: str | None = None
     descuento_sugerido: float
     partidas: list[PartidaIn]
@@ -51,7 +51,7 @@ class DatosIn(BaseModel):
     telefono: str
     correo: str | None = None
     rfc: str | None = None
-    ciudad: str | None = None
+    cp: str
 
 
 def total_de(ps) -> Decimal:
@@ -69,9 +69,9 @@ def ser(s: Solicitud, suc: dict, usr: dict, detalle=False):
          "pct_sugerido": pct(s.descuento_sugerido, s.total),
          "monto_autorizado": float(s.monto_autorizado) if s.monto_autorizado is not None else None,
          "pct_autorizado": pct(s.monto_autorizado, s.total) if s.monto_autorizado is not None else None,
-         "vence_en": s.vence_en, "previa_id": s.previa_id}
+         "vence_en": s.vence_en, "previa_id": s.previa_id, "preautorizada": s.preautorizada}
     if detalle:
-        d.update({"telefono": s.telefono, "correo": s.correo, "rfc": s.rfc, "ciudad": s.ciudad,
+        d.update({"telefono": s.telefono, "correo": s.correo, "rfc": s.rfc, "cp": s.cp, "preautorizada": s.preautorizada,
                   "comentario": s.comentario, "motivo_rechazo": s.motivo_rechazo,
                   "limite_monto": float(s.limite_monto) if s.limite_monto is not None else None,
                   "exceso_confirmado": s.exceso_confirmado, "validada_por": usr.get(s.validada_por),
@@ -109,6 +109,13 @@ async def cargar(db, sid, u) -> Solicitud:
     return s
 
 
+def limpiar_cp(c: str) -> str:
+    c = (c or "").strip()
+    if not re.fullmatch(r"\d{5}", c):
+        raise HTTPException(400, "El código postal debe tener 5 dígitos")
+    return c
+
+
 def limpiar_tel(t: str) -> str:
     dig = re.sub(r"\D", "", t or "")
     if len(dig) < 10:
@@ -125,6 +132,7 @@ async def crear(d: SolicitudIn, u: Usuario = Depends(usuario_actual), db: AsyncS
     if not d.cliente.strip():
         raise HTTPException(400, "Escribe el nombre o razón social del cliente")
     tel = limpiar_tel(d.telefono)
+    cp = limpiar_cp(d.cp)
     if not d.partidas:
         raise HTTPException(400, "Agrega al menos un producto")
     partidas = []
@@ -145,15 +153,45 @@ async def crear(d: SolicitudIn, u: Usuario = Depends(usuario_actual), db: AsyncS
         if not pv or pv.sucursal_id != sid or pv.estado != "rechazada":
             raise HTTPException(400, "Solo se puede ligar a una solicitud rechazada de la misma sucursal")
     s = Solicitud(folio=await siguiente_folio(db), sucursal_id=sid, creada_por=u.id, cliente=d.cliente.strip(),
-                  telefono=tel, correo=d.correo, rfc=(d.rfc or None) and d.rfc.strip().upper(), ciudad=d.ciudad,
+                  telefono=tel, correo=d.correo, rfc=(d.rfc or None) and d.rfc.strip().upper(), cp=cp,
                   comentario=d.comentario, total=total, descuento_sugerido=d.descuento_sugerido,
                   previa_id=d.previa_id, partidas=partidas)
     db.add(s)
     await db.flush()
     await registrar(db, s.id, u.nombre, "creada", f"Descuento sugerido ${d.descuento_sugerido:,.2f} sobre ${total:,.2f}"
                     + (f"; corrige la solicitud {pv.folio}" if d.previa_id else ""))
+    pre = await evaluar_preautorizado(db, partidas, d.descuento_sugerido)
+    if pre["aplica"]:
+        monto = D(str(d.descuento_sugerido))
+        s.estado, s.monto_autorizado, s.preautorizada = "autorizada", monto, True
+        s.limite_monto = D(str(pre["limite_margen"])) if pre["limite_margen"] is not None else None
+        s.validada_en = ahora()
+        s.vence_en = fin_del_dia(s.validada_en)
+        await registrar(db, s.id, "Sistema (preautorizado)", "autorizada",
+                        f"Descuento preautorizado ${monto:,.2f} ({pct(monto, total)} %), dentro del máximo ${pre['maximo']:,.2f}")
     await db.commit()
-    return {"id": s.id, "folio": s.folio}
+    return {"id": s.id, "folio": s.folio, "estado": s.estado, "preautorizada": s.preautorizada}
+
+
+class SimularIn(BaseModel):
+    partidas: list[PartidaIn]
+    descuento: float = 0
+
+
+@router.post("/solicitudes/simular")
+async def simular(d: SimularIn, u: Usuario = Depends(usuario_actual), db: AsyncSession = Depends(get_db)):
+    """Vista previa para el formulario: total, maximo preautorizado y si se autorizaria sola."""
+    ps = []
+    for p in d.partidas:
+        if p.cantidad > 0 and p.precio > 0:
+            pr = await db.get(Producto, p.sku.strip())
+            ps.append(Partida(sku=p.sku.strip(), descripcion="", cantidad=p.cantidad, precio=p.precio,
+                              grupo=pr.grupo if pr else None, familia=pr.familia if pr else None))
+    if not ps:
+        return {"total": 0, "maximo": 0, "aplica": False, "excede_margen": False, "limite_margen": None, "detalle": []}
+    r = await evaluar_preautorizado(db, ps, d.descuento)
+    r["total"] = float(total_de(ps))
+    return r
 
 
 @router.get("/solicitudes")
@@ -224,7 +262,7 @@ async def corregir_datos(sid: int, d: DatosIn, u: Usuario = Depends(usuario_actu
     if s.estado != "pendiente" or s.creada_por == u.id:
         raise HTTPException(400, "Solo puedes corregir datos de solicitudes pendientes que no capturaste")
     nuevo = {"cliente": d.cliente.strip(), "telefono": limpiar_tel(d.telefono), "correo": d.correo or None,
-             "rfc": (d.rfc or "").strip().upper() or None, "ciudad": d.ciudad or None}
+             "rfc": (d.rfc or "").strip().upper() or None, "cp": limpiar_cp(d.cp)}
     cambios = []
     for k, v in nuevo.items():
         if getattr(s, k) != v:

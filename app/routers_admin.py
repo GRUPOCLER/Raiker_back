@@ -4,7 +4,8 @@ from pydantic import BaseModel
 from sqlalchemy import select, delete, or_, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from .database import get_db
-from .models import Usuario, Sucursal, Zona, Margen, Producto, ROLES
+from datetime import date
+from .models import Usuario, Sucursal, Zona, Margen, Producto, Preautorizado, ROLES
 from .seguridad import usuario_actual, exigir, hash_pw
 
 router = APIRouter(prefix="/api", tags=["admin"])
@@ -17,15 +18,84 @@ def admin(u: Usuario = Depends(usuario_actual)):
 
 # ---------- catalogo (lectura para todos) ----------
 @router.get("/productos")
-async def productos(q: str = "", limite: int = Query(20, le=100), u: Usuario = Depends(usuario_actual),
+async def productos(q: str = "", grupo: str = "", familia: str = "", limite: int = Query(20, le=300), u: Usuario = Depends(usuario_actual),
                     db: AsyncSession = Depends(get_db)):
     qs = select(Producto).order_by(Producto.sku).limit(limite)
+    if grupo:
+        qs = qs.where(Producto.grupo == grupo)
+    if familia:
+        qs = qs.where(Producto.familia == familia)
     for t in q.split():
         like = f"%{t}%"
         qs = qs.where(or_(Producto.sku.ilike(like), Producto.descripcion.ilike(like)))
     return [{"sku": p.sku, "descripcion": p.descripcion, "grupo": p.grupo, "familia": p.familia,
              "precio_lista": float(p.precio_lista) if p.precio_lista is not None else None}
             for p in (await db.execute(qs)).scalars()]
+
+
+@router.get("/catalogo/arbol")
+async def arbol(u: Usuario = Depends(usuario_actual), db: AsyncSession = Depends(get_db)):
+    rows = (await db.execute(select(Producto.grupo, Producto.familia).distinct().order_by(Producto.grupo, Producto.familia))).all()
+    out: dict = {}
+    for g, f in rows:
+        out.setdefault(g, []).append(f)
+    return [{"grupo": g, "familias": fs} for g, fs in out.items()]
+
+
+class PreIn(BaseModel):
+    nombre: str
+    tipo: str
+    clave: str
+    pct: float
+    desde: date | None = None
+    hasta: date | None = None
+    activo: bool = True
+
+
+def pre_out(r: Preautorizado):
+    return {"id": r.id, "nombre": r.nombre, "tipo": r.tipo, "clave": r.clave, "pct": float(r.pct),
+            "desde": r.desde, "hasta": r.hasta, "activo": r.activo}
+
+
+@router.get("/preautorizados")
+async def preautorizados(u: Usuario = Depends(usuario_actual), db: AsyncSession = Depends(get_db)):
+    return [pre_out(r) for r in (await db.execute(select(Preautorizado).order_by(Preautorizado.tipo, Preautorizado.clave))).scalars()]
+
+
+async def validar_pre(db, d: PreIn):
+    if d.tipo not in ("sku", "familia", "grupo"):
+        raise HTTPException(400, "El alcance debe ser SKU, familia o grupo")
+    if not d.nombre.strip() or not d.clave.strip():
+        raise HTTPException(400, "Captura el nombre y el alcance")
+    if not (0 < d.pct <= 100):
+        raise HTTPException(400, "El porcentaje debe ser mayor a 0 y hasta 100")
+    if d.desde and d.hasta and d.hasta < d.desde:
+        raise HTTPException(400, "La vigencia final no puede ser anterior a la inicial")
+    existe = {"sku": (await db.get(Producto, d.clave.strip())) is not None,
+              "familia": bool((await db.execute(select(Producto.sku).where(Producto.familia == d.clave.strip()).limit(1))).first()),
+              "grupo": bool((await db.execute(select(Producto.sku).where(Producto.grupo == d.clave.strip()).limit(1))).first())}[d.tipo]
+    if not existe:
+        raise HTTPException(400, f"No existe {d.tipo} '{d.clave.strip()}' en el catálogo")
+
+
+@router.post("/admin/preautorizados")
+async def crear_pre(d: PreIn, _=Depends(admin), db: AsyncSession = Depends(get_db)):
+    await validar_pre(db, d)
+    r = Preautorizado(nombre=d.nombre.strip(), tipo=d.tipo, clave=d.clave.strip(), pct=d.pct, desde=d.desde, hasta=d.hasta, activo=d.activo)
+    db.add(r)
+    await db.commit()
+    return pre_out(r)
+
+
+@router.put("/admin/preautorizados/{rid}")
+async def editar_pre(rid: int, d: PreIn, _=Depends(admin), db: AsyncSession = Depends(get_db)):
+    r = await db.get(Preautorizado, rid)
+    if not r:
+        raise HTTPException(404, "No existe")
+    await validar_pre(db, d)
+    r.nombre, r.tipo, r.clave, r.pct, r.desde, r.hasta, r.activo = d.nombre.strip(), d.tipo, d.clave.strip(), d.pct, d.desde, d.hasta, d.activo
+    await db.commit()
+    return pre_out(r)
 
 
 @router.get("/sucursales")

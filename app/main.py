@@ -59,6 +59,9 @@ async def iniciar_bd():
         try:
             async with engine.begin() as c:
                 await c.run_sync(Base.metadata.create_all)
+                # create_all no agrega columnas a tablas existentes
+                await c.execute(text("ALTER TABLE solicitudes ADD COLUMN IF NOT EXISTS cp VARCHAR(5)"))
+                await c.execute(text("ALTER TABLE solicitudes ADD COLUMN IF NOT EXISTS preautorizada BOOLEAN DEFAULT FALSE"))
             await sembrar()
             ESTADO.update(bd="ok", error=None)
             return
