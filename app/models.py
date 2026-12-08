@@ -4,7 +4,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from .database import Base
 
 ROLES = ("admin", "sucursal", "gerente", "encargado", "consulta")
-ESTADOS = ("pendiente", "rechazada", "autorizada", "aplicada", "vencida")
+ESTADOS = ("guardada", "rechazada", "autorizada", "aplicada", "vencida")
 
 
 class Zona(Base):
@@ -43,6 +43,7 @@ class Producto(Base):
     grupo: Mapped[str] = mapped_column(String(80))
     familia: Mapped[str] = mapped_column(String(80))
     revisar: Mapped[bool] = mapped_column(Boolean, default=False)
+    tipo: Mapped[str] = mapped_column(String(12), default="equipo")  # equipo | accesorio | refaccion
     precio_lista: Mapped[float | None] = mapped_column(Numeric(14, 2), nullable=True)  # IVA incluido
 
 
@@ -92,7 +93,7 @@ class Solicitud(Base):
     comentario: Mapped[str | None] = mapped_column(Text, nullable=True)
     total: Mapped[float] = mapped_column(Numeric(14, 2))
     descuento_sugerido: Mapped[float] = mapped_column(Numeric(14, 2))
-    estado: Mapped[str] = mapped_column(String(15), default="pendiente")
+    estado: Mapped[str] = mapped_column(String(15), default="guardada")
     motivo_rechazo: Mapped[str | None] = mapped_column(Text, nullable=True)
     monto_autorizado: Mapped[float | None] = mapped_column(Numeric(14, 2), nullable=True)
     exceso_confirmado: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -118,6 +119,7 @@ class Partida(Base):
     precio: Mapped[float] = mapped_column(Numeric(14, 2))  # unitario, IVA incluido
     grupo: Mapped[str | None] = mapped_column(String(80), nullable=True)
     familia: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    tipo: Mapped[str | None] = mapped_column(String(12), nullable=True)
 
 
 class Bitacora(Base):

@@ -18,24 +18,42 @@ def admin(u: Usuario = Depends(usuario_actual)):
 
 # ---------- catalogo (lectura para todos) ----------
 @router.get("/productos")
-async def productos(q: str = "", grupo: str = "", familia: str = "", limite: int = Query(20, le=300), u: Usuario = Depends(usuario_actual),
+async def productos(q: str = "", grupo: str = "", familia: str = "", tipo: str = "", limite: int = Query(20, le=300), u: Usuario = Depends(usuario_actual),
                     db: AsyncSession = Depends(get_db)):
     qs = select(Producto).order_by(Producto.sku).limit(limite)
     if grupo:
         qs = qs.where(Producto.grupo == grupo)
     if familia:
         qs = qs.where(Producto.familia == familia)
+    if tipo:
+        qs = qs.where(Producto.tipo == tipo)
     for t in q.split():
         like = f"%{t}%"
         qs = qs.where(or_(Producto.sku.ilike(like), Producto.descripcion.ilike(like)))
-    return [{"sku": p.sku, "descripcion": p.descripcion, "grupo": p.grupo, "familia": p.familia,
+    return [{"sku": p.sku, "descripcion": p.descripcion, "grupo": p.grupo, "familia": p.familia, "tipo": p.tipo or "equipo",
              "precio_lista": float(p.precio_lista) if p.precio_lista is not None else None}
             for p in (await db.execute(qs)).scalars()]
 
 
+TIPOS = ("equipo", "accesorio", "refaccion")
+
+
+@router.get("/catalogo/tipos")
+async def tipos(u: Usuario = Depends(usuario_actual), db: AsyncSession = Depends(get_db)):
+    """Cuantos productos hay por tipo; el formulario solo ofrece los tipos que existen."""
+    rows = (await db.execute(select(Producto.tipo, func.count()).group_by(Producto.tipo))).all()
+    out = {t: 0 for t in TIPOS}
+    for t, n in rows:
+        out[t or "equipo"] = out.get(t or "equipo", 0) + n
+    return out
+
+
 @router.get("/catalogo/arbol")
-async def arbol(u: Usuario = Depends(usuario_actual), db: AsyncSession = Depends(get_db)):
-    rows = (await db.execute(select(Producto.grupo, Producto.familia).distinct().order_by(Producto.grupo, Producto.familia))).all()
+async def arbol(tipo: str = "", u: Usuario = Depends(usuario_actual), db: AsyncSession = Depends(get_db)):
+    qs = select(Producto.grupo, Producto.familia).distinct().order_by(Producto.grupo, Producto.familia)
+    if tipo:
+        qs = qs.where(Producto.tipo == tipo)
+    rows = (await db.execute(qs)).all()
     out: dict = {}
     for g, f in rows:
         out.setdefault(g, []).append(f)
@@ -250,19 +268,22 @@ class RevisionIn(BaseModel):
     grupo: str
     familia: str
     revisar: bool = False
+    tipo: str = "equipo"
 
 
 @router.get("/admin/catalogo")
-async def catalogo(q: str = "", solo_revisar: bool = False, limite: int = Query(100, le=500),
+async def catalogo(q: str = "", tipo: str = "", solo_revisar: bool = False, limite: int = Query(100, le=500),
                    _=Depends(admin), db: AsyncSession = Depends(get_db)):
     qs = select(Producto).order_by(Producto.sku).limit(limite)
     if solo_revisar:
         qs = qs.where(Producto.revisar)
+    if tipo:
+        qs = qs.where(Producto.tipo == tipo)
     for t in q.split():
         qs = qs.where(or_(Producto.sku.ilike(f"%{t}%"), Producto.descripcion.ilike(f"%{t}%")))
     tot = (await db.execute(select(func.count()).select_from(Producto).where(Producto.revisar))).scalar_one()
     return {"por_revisar": tot, "items": [{"sku": p.sku, "descripcion": p.descripcion, "original": p.original,
-            "grupo": p.grupo, "familia": p.familia, "revisar": p.revisar,
+            "grupo": p.grupo, "familia": p.familia, "revisar": p.revisar, "tipo": p.tipo or "equipo",
             "precio_lista": float(p.precio_lista) if p.precio_lista is not None else None}
             for p in (await db.execute(qs)).scalars()]}
 
@@ -272,14 +293,17 @@ async def revisar_producto(sku: str, d: RevisionIn, _=Depends(admin), db: AsyncS
     p = await db.get(Producto, sku)
     if not p:
         raise HTTPException(404, "No existe")
+    if d.tipo not in TIPOS:
+        raise HTTPException(400, "El tipo debe ser equipo, accesorio o refaccion")
     p.descripcion, p.grupo, p.familia, p.revisar = d.descripcion.strip(), d.grupo.strip(), d.familia.strip(), d.revisar
+    p.tipo = d.tipo
     await db.commit()
     return {"ok": True}
 
 
 @router.post("/admin/precios/importar")
 async def importar_precios(archivo: UploadFile = File(...), _=Depends(admin), db: AsyncSession = Depends(get_db)):
-    """Excel o CSV con columnas SKU y Precio (IVA incluido). Actualiza precio_lista de SKU existentes."""
+    """Excel o CSV con columnas SKU y Precio (IVA incluido); columna Tipo opcional (equipo, accesorio, refaccion)."""
     raw = await archivo.read()
     filas = []
     if (archivo.filename or "").lower().endswith((".xlsx", ".xlsm")):
@@ -297,6 +321,9 @@ async def importar_precios(archivo: UploadFile = File(...), _=Depends(admin), db
         i_pre = next(i for i, c in enumerate(enc) if c.startswith("precio"))
     except StopIteration:
         raise HTTPException(400, "El archivo debe traer columnas SKU y Precio en la primera fila")
+    i_tipo = next((i for i, c in enumerate(enc) if c == "tipo"), None)
+    norm = {"equipo": "equipo", "equipos": "equipo", "accesorio": "accesorio", "accesorios": "accesorio",
+            "refaccion": "refaccion", "refacciones": "refaccion", "refacción": "refaccion"}
     ok, omitidos = 0, []
     for f in filas[1:]:
         if len(f) <= max(i_sku, i_pre) or f[i_sku] in (None, ""):
@@ -313,6 +340,12 @@ async def importar_precios(archivo: UploadFile = File(...), _=Depends(admin), db
             omitidos.append(f"{sku}: SKU no existe en el catalogo")
             continue
         p.precio_lista = precio
+        if i_tipo is not None and i_tipo < len(f) and f[i_tipo]:
+            t = norm.get(str(f[i_tipo]).strip().lower())
+            if t:
+                p.tipo = t
+            else:
+                omitidos.append(f"{sku}: tipo '{f[i_tipo]}' no válido (equipo, accesorio o refaccion); se actualizó solo el precio")
         ok += 1
     await db.commit()
     return {"actualizados": ok, "omitidos": len(omitidos), "detalle_omitidos": omitidos[:50]}

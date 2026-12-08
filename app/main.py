@@ -62,6 +62,10 @@ async def iniciar_bd():
                 # create_all no agrega columnas a tablas existentes
                 await c.execute(text("ALTER TABLE solicitudes ADD COLUMN IF NOT EXISTS cp VARCHAR(5)"))
                 await c.execute(text("ALTER TABLE solicitudes ADD COLUMN IF NOT EXISTS preautorizada BOOLEAN DEFAULT FALSE"))
+                await c.execute(text("ALTER TABLE productos ADD COLUMN IF NOT EXISTS tipo VARCHAR(12) DEFAULT 'equipo'"))
+                await c.execute(text("UPDATE productos SET tipo='equipo' WHERE tipo IS NULL"))
+                await c.execute(text("ALTER TABLE partidas ADD COLUMN IF NOT EXISTS tipo VARCHAR(12)"))
+                await c.execute(text("UPDATE solicitudes SET estado='guardada' WHERE estado='pendiente'"))
             await sembrar()
             ESTADO.update(bd="ok", error=None)
             return

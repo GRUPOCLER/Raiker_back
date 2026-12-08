@@ -76,7 +76,7 @@ def ser(s: Solicitud, suc: dict, usr: dict, detalle=False):
                   "validada_en": s.validada_en, "aplicada_por": usr.get(s.aplicada_por), "aplicada_en": s.aplicada_en,
                   "fecha_aplicacion": s.fecha_aplicacion, "folio_r1": s.folio_r1,
                   "partidas": [{"sku": p.sku, "descripcion": p.descripcion, "cantidad": float(p.cantidad),
-                                "precio": float(p.precio), "importe": float(p.cantidad * p.precio)} for p in s.partidas]})
+                                "precio": float(p.precio), "tipo": p.tipo, "importe": float(p.cantidad * p.precio)} for p in s.partidas]})
     return d
 
 
@@ -142,7 +142,7 @@ async def crear(d: SolicitudIn, u: Usuario = Depends(usuario_actual), db: AsyncS
         pr = await db.get(Producto, p.sku.strip())
         partidas.append(Partida(sku=p.sku.strip(), descripcion=(pr.descripcion if pr else p.descripcion).strip(),
                                 cantidad=p.cantidad, precio=p.precio, grupo=pr.grupo if pr else None,
-                                familia=pr.familia if pr else None))
+                                familia=pr.familia if pr else None, tipo=pr.tipo if pr else None))
         if not pr and not p.descripcion.strip():
             raise HTTPException(400, f"{p.sku}: SKU fuera de catálogo, escribe la descripción")
     total = total_de(partidas)
@@ -156,7 +156,7 @@ async def crear(d: SolicitudIn, u: Usuario = Depends(usuario_actual), db: AsyncS
                   previa_id=d.previa_id, partidas=partidas)
     db.add(s)
     await db.flush()
-    await registrar(db, s.id, u.nombre, "creada", f"Solicitud por ${total:,.2f}"
+    await registrar(db, s.id, u.nombre, "creada", f"Solicitud de descuento guardada por ${total:,.2f}"
                     + (f"; corrige la solicitud {pv.folio}" if d.previa_id else ""))
     await db.commit()
     return {"id": s.id, "folio": s.folio, "estado": s.estado}
@@ -175,7 +175,7 @@ async def lista(vista: str = "mias", estado: str | None = None, q: str = "", suc
         qs = qs.where(Solicitud.sucursal_id.in_(await zona_sucursales(db, u)))
     if vista == "validar":
         exigir(u, "gerente")
-        qs = qs.where(Solicitud.estado == "pendiente", Solicitud.creada_por != u.id)
+        qs = qs.where(Solicitud.estado == "guardada", Solicitud.creada_por != u.id)
     elif vista == "aplicar":
         exigir(u, "encargado")
         qs = qs.where(Solicitud.estado == "autorizada")
@@ -195,7 +195,7 @@ async def resumen(u: Usuario = Depends(usuario_actual), db: AsyncSession = Depen
     out = {"por_validar": 0, "por_aplicar": 0, "rechazadas": 0}
     if u.rol == "gerente":
         out["por_validar"] = (await db.execute(select(func.count()).select_from(Solicitud).where(
-            Solicitud.sucursal_id == u.sucursal_id, Solicitud.estado == "pendiente", Solicitud.creada_por != u.id))).scalar_one()
+            Solicitud.sucursal_id == u.sucursal_id, Solicitud.estado == "guardada", Solicitud.creada_por != u.id))).scalar_one()
     if u.rol == "encargado":
         out["por_aplicar"] = (await db.execute(select(func.count()).select_from(Solicitud).where(
             Solicitud.sucursal_id.in_(await zona_sucursales(db, u)), Solicitud.estado == "autorizada"))).scalar_one()
@@ -217,12 +217,12 @@ async def detalle(sid: int, u: Usuario = Depends(usuario_actual), db: AsyncSessi
     d["previa_folio"] = pv.folio if pv else None
     nueva = (await db.execute(select(Solicitud.folio).where(Solicitud.previa_id == sid))).scalars().first()
     d["corregida_en"] = nueva
-    if s.estado == "pendiente":
+    if s.estado == "guardada":
         pre = await evaluar_preautorizado(db, s.partidas, 0)
         lim = await limite_monto(db, s.partidas)
         d["ref_preautorizado_pct"] = pct(pre["maximo"], s.total) if pre["maximo"] else None
         d["ref_limite_pct"] = pct(lim, s.total) if lim is not None else None
-    d["puede_validar"] = u.rol in ("gerente", "admin") and s.estado == "pendiente" and s.creada_por != u.id
+    d["puede_validar"] = u.rol in ("gerente", "admin") and s.estado == "guardada" and s.creada_por != u.id
     d["puede_aplicar"] = u.rol in ("encargado", "admin") and s.estado == "autorizada"
     d["puede_corregir_datos"] = d["puede_validar"]
     return d
@@ -232,8 +232,8 @@ async def detalle(sid: int, u: Usuario = Depends(usuario_actual), db: AsyncSessi
 async def corregir_datos(sid: int, d: DatosIn, u: Usuario = Depends(usuario_actual), db: AsyncSession = Depends(get_db)):
     exigir(u, "gerente")
     s = await cargar(db, sid, u)
-    if s.estado != "pendiente" or s.creada_por == u.id:
-        raise HTTPException(400, "Solo puedes corregir datos de solicitudes pendientes que no capturaste")
+    if s.estado != "guardada" or s.creada_por == u.id:
+        raise HTTPException(400, "Solo puedes corregir datos de solicitudes guardadas que no capturaste")
     nuevo = {"cliente": d.cliente.strip(), "telefono": limpiar_tel(d.telefono), "correo": d.correo or None,
              "rfc": (d.rfc or "").strip().upper() or None, "cp": limpiar_cp(d.cp)}
     cambios = []
@@ -253,7 +253,7 @@ async def validar(sid: int, d: ValidarIn, u: Usuario = Depends(usuario_actual), 
     s = await cargar(db, sid, u)
     if s.creada_por == u.id:
         raise HTTPException(403, "No puedes validar una solicitud que capturaste tú")
-    if s.estado != "pendiente":
+    if s.estado != "guardada":
         raise HTTPException(400, f"La solicitud ya está {s.estado}")
     if d.accion == "rechazar":
         if not (d.motivo or "").strip():
@@ -318,7 +318,7 @@ async def tablero(dias: int = 30, u: Usuario = Depends(usuario_actual), db: Asyn
         qs = qs.where(Solicitud.sucursal_id.in_(await zona_sucursales(db, u)))
     rows = (await db.execute(qs)).scalars().all()
     suc, _ = await mapas(db)
-    est = {e: 0 for e in ("pendiente", "autorizada", "aplicada", "rechazada", "vencida")}
+    est = {e: 0 for e in ("guardada", "autorizada", "aplicada", "rechazada", "vencida")}
     por = {}
     horas = []
     for s in rows:
