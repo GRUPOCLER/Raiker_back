@@ -28,7 +28,6 @@ class SolicitudIn(BaseModel):
     rfc: str | None = None
     cp: str
     comentario: str | None = None
-    descuento_sugerido: float
     partidas: list[PartidaIn]
     sucursal_id: int | None = None
     previa_id: int | None = None
@@ -36,7 +35,7 @@ class SolicitudIn(BaseModel):
 
 class ValidarIn(BaseModel):
     accion: str  # autorizar | rechazar
-    monto_autorizado: float | None = None
+    porcentaje: float | None = None  # % de descuento sobre el total
     motivo: str | None = None
     confirmar_exceso: bool = False
 
@@ -65,8 +64,7 @@ def pct(monto, total):
 def ser(s: Solicitud, suc: dict, usr: dict, detalle=False):
     d = {"id": s.id, "folio": s.folio, "creada_en": s.creada_en, "sucursal_id": s.sucursal_id,
          "sucursal": suc.get(s.sucursal_id), "creada_por": usr.get(s.creada_por), "cliente": s.cliente,
-         "estado": s.estado, "total": float(s.total), "descuento_sugerido": float(s.descuento_sugerido),
-         "pct_sugerido": pct(s.descuento_sugerido, s.total),
+         "estado": s.estado, "total": float(s.total),
          "monto_autorizado": float(s.monto_autorizado) if s.monto_autorizado is not None else None,
          "pct_autorizado": pct(s.monto_autorizado, s.total) if s.monto_autorizado is not None else None,
          "vence_en": s.vence_en, "previa_id": s.previa_id, "preautorizada": s.preautorizada}
@@ -146,52 +144,20 @@ async def crear(d: SolicitudIn, u: Usuario = Depends(usuario_actual), db: AsyncS
         if not pr and not p.descripcion.strip():
             raise HTTPException(400, f"{p.sku}: SKU fuera de catálogo, escribe la descripción")
     total = total_de(partidas)
-    if d.descuento_sugerido <= 0 or D(str(d.descuento_sugerido)) > total:
-        raise HTTPException(400, "El descuento sugerido debe ser mayor a cero y no superar el total")
     if d.previa_id:
         pv = await db.get(Solicitud, d.previa_id)
         if not pv or pv.sucursal_id != sid or pv.estado != "rechazada":
             raise HTTPException(400, "Solo se puede ligar a una solicitud rechazada de la misma sucursal")
     s = Solicitud(folio=await siguiente_folio(db), sucursal_id=sid, creada_por=u.id, cliente=d.cliente.strip(),
                   telefono=tel, correo=d.correo, rfc=(d.rfc or None) and d.rfc.strip().upper(), cp=cp,
-                  comentario=d.comentario, total=total, descuento_sugerido=d.descuento_sugerido,
+                  comentario=d.comentario, total=total, descuento_sugerido=0,
                   previa_id=d.previa_id, partidas=partidas)
     db.add(s)
     await db.flush()
-    await registrar(db, s.id, u.nombre, "creada", f"Descuento sugerido ${d.descuento_sugerido:,.2f} sobre ${total:,.2f}"
+    await registrar(db, s.id, u.nombre, "creada", f"Solicitud por ${total:,.2f}"
                     + (f"; corrige la solicitud {pv.folio}" if d.previa_id else ""))
-    pre = await evaluar_preautorizado(db, partidas, d.descuento_sugerido)
-    if pre["aplica"]:
-        monto = D(str(d.descuento_sugerido))
-        s.estado, s.monto_autorizado, s.preautorizada = "autorizada", monto, True
-        s.limite_monto = D(str(pre["limite_margen"])) if pre["limite_margen"] is not None else None
-        s.validada_en = ahora()
-        s.vence_en = fin_del_dia(s.validada_en)
-        await registrar(db, s.id, "Sistema (preautorizado)", "autorizada",
-                        f"Descuento preautorizado ${monto:,.2f} ({pct(monto, total)} %), dentro del máximo ${pre['maximo']:,.2f}")
     await db.commit()
-    return {"id": s.id, "folio": s.folio, "estado": s.estado, "preautorizada": s.preautorizada}
-
-
-class SimularIn(BaseModel):
-    partidas: list[PartidaIn]
-    descuento: float = 0
-
-
-@router.post("/solicitudes/simular")
-async def simular(d: SimularIn, u: Usuario = Depends(usuario_actual), db: AsyncSession = Depends(get_db)):
-    """Vista previa para el formulario: total, maximo preautorizado y si se autorizaria sola."""
-    ps = []
-    for p in d.partidas:
-        if p.cantidad > 0 and p.precio > 0:
-            pr = await db.get(Producto, p.sku.strip())
-            ps.append(Partida(sku=p.sku.strip(), descripcion="", cantidad=p.cantidad, precio=p.precio,
-                              grupo=pr.grupo if pr else None, familia=pr.familia if pr else None))
-    if not ps:
-        return {"total": 0, "maximo": 0, "aplica": False, "excede_margen": False, "limite_margen": None, "detalle": []}
-    r = await evaluar_preautorizado(db, ps, d.descuento)
-    r["total"] = float(total_de(ps))
-    return r
+    return {"id": s.id, "folio": s.folio, "estado": s.estado}
 
 
 @router.get("/solicitudes")
@@ -249,6 +215,11 @@ async def detalle(sid: int, u: Usuario = Depends(usuario_actual), db: AsyncSessi
     d["previa_folio"] = pv.folio if pv else None
     nueva = (await db.execute(select(Solicitud.folio).where(Solicitud.previa_id == sid))).scalars().first()
     d["corregida_en"] = nueva
+    if s.estado == "pendiente":
+        pre = await evaluar_preautorizado(db, s.partidas, 0)
+        lim = await limite_monto(db, s.partidas)
+        d["ref_preautorizado_pct"] = pct(pre["maximo"], s.total) if pre["maximo"] else None
+        d["ref_limite_pct"] = pct(lim, s.total) if lim is not None else None
     d["puede_validar"] = u.rol in ("gerente", "admin") and s.estado == "pendiente" and s.creada_por != u.id
     d["puede_aplicar"] = u.rol in ("encargado", "admin") and s.estado == "autorizada"
     d["puede_corregir_datos"] = d["puede_validar"]
@@ -289,24 +260,22 @@ async def validar(sid: int, d: ValidarIn, u: Usuario = Depends(usuario_actual), 
         s.validada_por, s.validada_en = u.id, ahora()
         await registrar(db, s.id, u.nombre, "rechazada", s.motivo_rechazo)
     elif d.accion == "autorizar":
-        if d.monto_autorizado is None or d.monto_autorizado <= 0:
-            raise HTTPException(400, "Captura el monto autorizado")
-        monto = D(str(d.monto_autorizado))
-        if monto > s.total:
-            raise HTTPException(400, "El monto autorizado no puede superar el total de la solicitud")
+        if d.porcentaje is None or not (0 < d.porcentaje <= 100):
+            raise HTTPException(400, "Captura el porcentaje de descuento (mayor a 0 y hasta 100)")
+        monto = (s.total * D(str(d.porcentaje)) / 100).quantize(D("0.01"))
         lim = await limite_monto(db, s.partidas)
         exceso = lim is not None and monto > lim
         if exceso and not d.confirmar_exceso:
             raise HTTPException(409, {"codigo": "exceso_margen", "limite": float(lim),
-                                      "mensaje": f"El monto supera el máximo por margen (${lim:,.2f})."})
-        if monto > s.descuento_sugerido and not d.confirmar_exceso:
-            raise HTTPException(409, {"codigo": "mayor_a_sugerido", "sugerido": float(s.descuento_sugerido),
-                                      "mensaje": "El monto es mayor al descuento sugerido por la sucursal."})
+                                      "mensaje": f"El descuento supera el máximo por margen (${lim:,.2f}, {pct(lim, s.total)} %)."})
+        pre = await evaluar_preautorizado(db, s.partidas, monto)
         s.estado, s.monto_autorizado, s.limite_monto, s.exceso_confirmado = "autorizada", monto, lim, bool(exceso)
+        s.preautorizada = bool(pre["aplica"])
         s.validada_por, s.validada_en = u.id, ahora()
         s.vence_en = fin_del_dia(s.validada_en)
         await registrar(db, s.id, u.nombre, "autorizada",
-                        f"Monto autorizado ${monto:,.2f} ({pct(monto, s.total)} %)" + ("; excede el margen, confirmado" if exceso else ""))
+                        f"Descuento {d.porcentaje:g} % = ${monto:,.2f}" + ("; dentro de lo preautorizado" if pre["aplica"] else "")
+                        + ("; excede el margen, confirmado" if exceso else ""))
     else:
         raise HTTPException(400, "Acción no válida")
     await db.commit()
@@ -352,9 +321,8 @@ async def tablero(dias: int = 30, u: Usuario = Depends(usuario_actual), db: Asyn
     horas = []
     for s in rows:
         est[s.estado] += 1
-        x = por.setdefault(suc.get(s.sucursal_id), {"sucursal": suc.get(s.sucursal_id), "solicitudes": 0, "sugerido": 0.0, "autorizado": 0.0, "rechazadas": 0})
+        x = por.setdefault(suc.get(s.sucursal_id), {"sucursal": suc.get(s.sucursal_id), "solicitudes": 0, "autorizado": 0.0, "rechazadas": 0})
         x["solicitudes"] += 1
-        x["sugerido"] += float(s.descuento_sugerido)
         if s.estado in ("autorizada", "aplicada", "vencida") and s.monto_autorizado:
             x["autorizado"] += float(s.monto_autorizado)
         x["rechazadas"] += s.estado == "rechazada"
