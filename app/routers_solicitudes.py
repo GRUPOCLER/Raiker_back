@@ -26,7 +26,7 @@ class SolicitudIn(BaseModel):
     telefono: str
     correo: str | None = None
     rfc: str | None = None
-    cp: str
+    cp: str | None = None
     comentario: str | None = None
     partidas: list[PartidaIn]
     sucursal_id: int | None = None
@@ -50,7 +50,7 @@ class DatosIn(BaseModel):
     telefono: str
     correo: str | None = None
     rfc: str | None = None
-    cp: str
+    cp: str | None = None
 
 
 def total_de(ps) -> Decimal:
@@ -107,8 +107,10 @@ async def cargar(db, sid, u) -> Solicitud:
     return s
 
 
-def limpiar_cp(c: str) -> str:
+def limpiar_cp(c: str | None) -> str | None:
     c = (c or "").strip()
+    if not c:
+        return None
     if not re.fullmatch(r"\d{5}", c):
         raise HTTPException(400, "El código postal debe tener 5 dígitos")
     return c
