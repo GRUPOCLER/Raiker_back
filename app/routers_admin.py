@@ -1,0 +1,248 @@
+import csv, io
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query
+from pydantic import BaseModel
+from sqlalchemy import select, delete, or_, func
+from sqlalchemy.ext.asyncio import AsyncSession
+from .database import get_db
+from .models import Usuario, Sucursal, Zona, Margen, Producto, ROLES
+from .seguridad import usuario_actual, exigir, hash_pw
+
+router = APIRouter(prefix="/api", tags=["admin"])
+
+
+def admin(u: Usuario = Depends(usuario_actual)):
+    exigir(u, "admin")
+    return u
+
+
+# ---------- catalogo (lectura para todos) ----------
+@router.get("/productos")
+async def productos(q: str = "", limite: int = Query(20, le=100), u: Usuario = Depends(usuario_actual),
+                    db: AsyncSession = Depends(get_db)):
+    qs = select(Producto).order_by(Producto.sku).limit(limite)
+    for t in q.split():
+        like = f"%{t}%"
+        qs = qs.where(or_(Producto.sku.ilike(like), Producto.descripcion.ilike(like)))
+    return [{"sku": p.sku, "descripcion": p.descripcion, "grupo": p.grupo, "familia": p.familia,
+             "precio_lista": float(p.precio_lista) if p.precio_lista is not None else None}
+            for p in (await db.execute(qs)).scalars()]
+
+
+@router.get("/sucursales")
+async def sucursales(u: Usuario = Depends(usuario_actual), db: AsyncSession = Depends(get_db)):
+    zs = {z.id: z.nombre for z in (await db.execute(select(Zona))).scalars()}
+    return [{"id": s.id, "nombre": s.nombre, "zona_id": s.zona_id, "zona": zs.get(s.zona_id), "activa": s.activa}
+            for s in (await db.execute(select(Sucursal).order_by(Sucursal.nombre))).scalars()]
+
+
+# ---------- administracion ----------
+class UsuarioIn(BaseModel):
+    usuario: str
+    nombre: str
+    correo: str | None = None
+    rol: str
+    sucursal_id: int | None = None
+    zona_id: int | None = None
+    activo: bool = True
+    password: str | None = None
+
+
+def validar_usuario(d: UsuarioIn):
+    if d.rol not in ROLES:
+        raise HTTPException(400, "Rol no valido")
+    if d.rol in ("sucursal", "gerente") and not d.sucursal_id:
+        raise HTTPException(400, "Este rol requiere una sucursal")
+    if d.rol == "encargado" and not d.zona_id:
+        raise HTTPException(400, "El encargado requiere una zona")
+
+
+def out(u: Usuario):
+    return {"id": u.id, "usuario": u.usuario, "nombre": u.nombre, "correo": u.correo, "rol": u.rol,
+            "sucursal_id": u.sucursal_id, "zona_id": u.zona_id, "activo": u.activo}
+
+
+@router.get("/admin/usuarios")
+async def usuarios(_=Depends(admin), db: AsyncSession = Depends(get_db)):
+    return [out(u) for u in (await db.execute(select(Usuario).order_by(Usuario.nombre))).scalars()]
+
+
+async def un_gerente(db, d: UsuarioIn, uid: int | None):
+    if d.rol == "gerente" and d.activo:
+        q = select(Usuario.id).where(Usuario.rol == "gerente", Usuario.sucursal_id == d.sucursal_id, Usuario.activo)
+        if uid:
+            q = q.where(Usuario.id != uid)
+        if (await db.execute(q)).first():
+            raise HTTPException(400, "Esa sucursal ya tiene gerente; desactivalo o cambialo primero")
+
+
+@router.post("/admin/usuarios")
+async def crear_usuario(d: UsuarioIn, _=Depends(admin), db: AsyncSession = Depends(get_db)):
+    validar_usuario(d)
+    if not d.password or len(d.password) < 8:
+        raise HTTPException(400, "La contrasena inicial debe tener al menos 8 caracteres")
+    nom = d.usuario.strip().lower()
+    if (await db.execute(select(Usuario.id).where(Usuario.usuario == nom))).first():
+        raise HTTPException(400, "Ese usuario ya existe")
+    await un_gerente(db, d, None)
+    u = Usuario(usuario=nom, nombre=d.nombre.strip(), correo=d.correo, rol=d.rol, sucursal_id=d.sucursal_id,
+                zona_id=d.zona_id, activo=d.activo, password_hash=hash_pw(d.password), debe_cambiar=True)
+    db.add(u)
+    await db.commit()
+    return out(u)
+
+
+@router.put("/admin/usuarios/{uid}")
+async def editar_usuario(uid: int, d: UsuarioIn, a=Depends(admin), db: AsyncSession = Depends(get_db)):
+    validar_usuario(d)
+    u = await db.get(Usuario, uid)
+    if not u:
+        raise HTTPException(404, "No existe")
+    if u.id == a.id and (not d.activo or d.rol != "admin"):
+        raise HTTPException(400, "No puedes quitarte tu propio acceso de administrador")
+    await un_gerente(db, d, uid)
+    u.nombre, u.correo, u.rol, u.sucursal_id, u.zona_id, u.activo = d.nombre.strip(), d.correo, d.rol, d.sucursal_id, d.zona_id, d.activo
+    if d.password:
+        if len(d.password) < 8:
+            raise HTTPException(400, "La contrasena debe tener al menos 8 caracteres")
+        u.password_hash, u.debe_cambiar = hash_pw(d.password), True
+    await db.commit()
+    return out(u)
+
+
+class ZonaIn(BaseModel):
+    nombre: str
+
+
+@router.get("/admin/zonas")
+async def zonas(_=Depends(usuario_actual), db: AsyncSession = Depends(get_db)):
+    return [{"id": z.id, "nombre": z.nombre} for z in (await db.execute(select(Zona).order_by(Zona.nombre))).scalars()]
+
+
+@router.post("/admin/zonas")
+async def crear_zona(d: ZonaIn, _=Depends(admin), db: AsyncSession = Depends(get_db)):
+    n = d.nombre.strip()
+    if not n:
+        raise HTTPException(400, "Escribe el nombre de la zona")
+    if (await db.execute(select(Zona.id).where(func.lower(Zona.nombre) == n.lower()))).first():
+        raise HTTPException(400, "Esa zona ya existe")
+    z = Zona(nombre=n)
+    db.add(z)
+    await db.commit()
+    return {"id": z.id, "nombre": z.nombre}
+
+
+class SucursalIn(BaseModel):
+    zona_id: int | None = None
+    activa: bool = True
+
+
+@router.put("/admin/sucursales/{sid}")
+async def editar_sucursal(sid: int, d: SucursalIn, _=Depends(admin), db: AsyncSession = Depends(get_db)):
+    s = await db.get(Sucursal, sid)
+    if not s:
+        raise HTTPException(404, "No existe")
+    s.zona_id, s.activa = d.zona_id, d.activa
+    await db.commit()
+    return {"ok": True}
+
+
+class MargenIn(BaseModel):
+    tipo: str
+    clave: str
+    descuento_max_pct: float
+
+
+@router.get("/admin/margenes")
+async def margenes(_=Depends(usuario_actual), db: AsyncSession = Depends(get_db)):
+    grupos = [r[0] for r in (await db.execute(select(Producto.grupo).distinct().order_by(Producto.grupo))).all()]
+    fams = [{"grupo": g, "familia": f} for g, f in
+            (await db.execute(select(Producto.grupo, Producto.familia).distinct().order_by(Producto.grupo, Producto.familia))).all()]
+    ms = [{"tipo": m.tipo, "clave": m.clave, "descuento_max_pct": float(m.descuento_max_pct)}
+          for m in (await db.execute(select(Margen))).scalars()]
+    return {"grupos": grupos, "familias": fams, "margenes": ms}
+
+
+@router.put("/admin/margenes")
+async def guardar_margenes(items: list[MargenIn], _=Depends(admin), db: AsyncSession = Depends(get_db)):
+    """Reemplaza todas las reglas. Se omiten las que vengan vacias."""
+    for m in items:
+        if m.tipo not in ("general", "grupo", "familia") or not (0 <= m.descuento_max_pct <= 100):
+            raise HTTPException(400, "Regla de margen no valida (0 a 100 %)")
+    await db.execute(delete(Margen))
+    for m in items:
+        db.add(Margen(tipo=m.tipo, clave="*" if m.tipo == "general" else m.clave, descuento_max_pct=m.descuento_max_pct))
+    await db.commit()
+    return {"ok": True, "reglas": len(items)}
+
+
+class RevisionIn(BaseModel):
+    descripcion: str
+    grupo: str
+    familia: str
+    revisar: bool = False
+
+
+@router.get("/admin/catalogo")
+async def catalogo(q: str = "", solo_revisar: bool = False, limite: int = Query(100, le=500),
+                   _=Depends(admin), db: AsyncSession = Depends(get_db)):
+    qs = select(Producto).order_by(Producto.sku).limit(limite)
+    if solo_revisar:
+        qs = qs.where(Producto.revisar)
+    for t in q.split():
+        qs = qs.where(or_(Producto.sku.ilike(f"%{t}%"), Producto.descripcion.ilike(f"%{t}%")))
+    tot = (await db.execute(select(func.count()).select_from(Producto).where(Producto.revisar))).scalar_one()
+    return {"por_revisar": tot, "items": [{"sku": p.sku, "descripcion": p.descripcion, "original": p.original,
+            "grupo": p.grupo, "familia": p.familia, "revisar": p.revisar,
+            "precio_lista": float(p.precio_lista) if p.precio_lista is not None else None}
+            for p in (await db.execute(qs)).scalars()]}
+
+
+@router.put("/admin/catalogo/{sku}")
+async def revisar_producto(sku: str, d: RevisionIn, _=Depends(admin), db: AsyncSession = Depends(get_db)):
+    p = await db.get(Producto, sku)
+    if not p:
+        raise HTTPException(404, "No existe")
+    p.descripcion, p.grupo, p.familia, p.revisar = d.descripcion.strip(), d.grupo.strip(), d.familia.strip(), d.revisar
+    await db.commit()
+    return {"ok": True}
+
+
+@router.post("/admin/precios/importar")
+async def importar_precios(archivo: UploadFile = File(...), _=Depends(admin), db: AsyncSession = Depends(get_db)):
+    """Excel o CSV con columnas SKU y Precio (IVA incluido). Actualiza precio_lista de SKU existentes."""
+    raw = await archivo.read()
+    filas = []
+    if (archivo.filename or "").lower().endswith((".xlsx", ".xlsm")):
+        from openpyxl import load_workbook
+        ws = load_workbook(io.BytesIO(raw), read_only=True, data_only=True).active
+        filas = [list(r) for r in ws.iter_rows(values_only=True)]
+    else:
+        txt = raw.decode("utf-8-sig", errors="replace")
+        filas = list(csv.reader(io.StringIO(txt), delimiter=";" if txt.count(";") > txt.count(",") else ","))
+    if not filas:
+        raise HTTPException(400, "El archivo esta vacio")
+    enc = [str(c or "").strip().lower() for c in filas[0]]
+    try:
+        i_sku = next(i for i, c in enumerate(enc) if c in ("sku", "codigo", "clave"))
+        i_pre = next(i for i, c in enumerate(enc) if c.startswith("precio"))
+    except StopIteration:
+        raise HTTPException(400, "El archivo debe traer columnas SKU y Precio en la primera fila")
+    ok, omitidos = 0, []
+    for f in filas[1:]:
+        if len(f) <= max(i_sku, i_pre) or f[i_sku] in (None, ""):
+            continue
+        sku = str(f[i_sku]).strip()
+        try:
+            precio = float(str(f[i_pre]).replace("$", "").replace(",", "").strip())
+            assert precio > 0
+        except Exception:
+            omitidos.append(f"{sku}: precio no valido")
+            continue
+        p = await db.get(Producto, sku)
+        if not p:
+            omitidos.append(f"{sku}: SKU no existe en el catalogo")
+            continue
+        p.precio_lista = precio
+        ok += 1
+    await db.commit()
+    return {"actualizados": ok, "omitidos": len(omitidos), "detalle_omitidos": omitidos[:50]}
