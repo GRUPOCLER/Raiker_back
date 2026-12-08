@@ -1,4 +1,5 @@
 import csv, io
+from fastapi.responses import StreamingResponse
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query
 from pydantic import BaseModel
 from sqlalchemy import select, delete, or_, func
@@ -326,6 +327,56 @@ async def revisar_producto(sku: str, d: RevisionIn, _=Depends(admin), db: AsyncS
     p.tipo = d.tipo
     await db.commit()
     return {"ok": True}
+
+
+@router.get("/admin/plantilla")
+async def plantilla(modo: str = "vacia", _=Depends(admin), db: AsyncSession = Depends(get_db)):
+    """Plantilla xlsx para cargar tipo, precio y costo. modo=catalogo la trae con los productos y valores actuales."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.worksheet.datavalidation import DataValidation
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Productos"
+    ws.append(["SKU", "Descripcion (solo referencia)", "Tipo", "Precio con IVA", "Costo sin IVA"])
+    if modo == "catalogo":
+        for p in (await db.execute(select(Producto).order_by(Producto.sku))).scalars():
+            ws.append([p.sku, p.descripcion, p.tipo or "equipo",
+                       float(p.precio_lista) if p.precio_lista is not None else None,
+                       float(p.costo) if p.costo is not None else None])
+    else:
+        ws.append(["EJEMPLO-001", "Producto de ejemplo (borra esta fila)", "equipo", 11600, 8000])
+        ws.append(["EJEMPLO-002", "Refaccion de ejemplo (borra esta fila)", "refaccion", 580, 300])
+    for c in ws[1]:
+        c.font = Font(bold=True, color="FFFFFF")
+        c.fill = PatternFill("solid", fgColor="4E8F2F")
+    for col, w in zip("ABCDE", (18, 60, 14, 16, 16)):
+        ws.column_dimensions[col].width = w
+    ws.freeze_panes = "A2"
+    dv = DataValidation(type="list", formula1='"equipo,accesorio,refaccion"', allow_blank=True)
+    ws.add_data_validation(dv)
+    dv.add("C2:C20000")
+    for r in ws.iter_rows(min_row=2, min_col=4, max_col=5):
+        for c in r:
+            c.number_format = "#,##0.00"
+    ins = wb.create_sheet("Instrucciones")
+    for t in ["Como cargar la lista de productos",
+              "1. SKU: debe existir en el catalogo; los que no existan se omiten y se listan al importar.",
+              "2. Tipo: equipo, accesorio o refaccion (si lo dejas vacio no cambia).",
+              "3. Precio con IVA: precio de lista, IVA incluido, en MXN (si lo dejas vacio no cambia).",
+              "4. Costo sin IVA: costo del producto sin IVA, en MXN. Se usa para el semaforo de margen (si lo dejas vacio no cambia).",
+              "5. La descripcion es solo para que identifiques el producto; no se importa.",
+              "6. Puedes subir solo las columnas que necesites; la fila 1 debe conservar los encabezados.",
+              "7. Importa el archivo en Administracion > Lista de precios."]:
+        ins.append([t])
+    ins["A1"].font = Font(bold=True, size=13)
+    ins.column_dimensions["A"].width = 110
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    nombre = "catalogo_actual.xlsx" if modo == "catalogo" else "plantilla_productos.xlsx"
+    return StreamingResponse(buf, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                             headers={"Content-Disposition": f'attachment; filename="{nombre}"'})
 
 
 @router.post("/admin/precios/importar")
