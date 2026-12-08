@@ -5,7 +5,8 @@ from sqlalchemy import select, delete, or_, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from .database import get_db
 from datetime import date
-from .models import Usuario, Sucursal, Zona, Margen, Producto, Preautorizado, ROLES
+from .models import Usuario, Sucursal, Zona, Margen, Producto, Preautorizado, Config, ROLES
+from .servicios import config_semaforo
 from .seguridad import usuario_actual, exigir, hash_pw
 
 router = APIRouter(prefix="/api", tags=["admin"])
@@ -263,6 +264,32 @@ async def guardar_margenes(items: list[MargenIn], _=Depends(admin), db: AsyncSes
     return {"ok": True, "reglas": len(items)}
 
 
+class ConfigIn(BaseModel):
+    margen_minimo: float
+    margen_recomendado: float
+
+
+@router.get("/admin/semaforo")
+async def get_semaforo(_=Depends(admin), db: AsyncSession = Depends(get_db)):
+    return await config_semaforo(db)
+
+
+@router.put("/admin/semaforo")
+async def put_semaforo(d: ConfigIn, _=Depends(admin), db: AsyncSession = Depends(get_db)):
+    if not (-100 <= d.margen_minimo <= 100 and -100 <= d.margen_recomendado <= 100):
+        raise HTTPException(400, "Los márgenes deben estar entre -100 y 100")
+    if d.margen_recomendado < d.margen_minimo:
+        raise HTTPException(400, "El margen recomendado no puede ser menor al mínimo")
+    for k, v in (("margen_minimo", d.margen_minimo), ("margen_recomendado", d.margen_recomendado)):
+        c = await db.get(Config, k)
+        if c:
+            c.valor = v
+        else:
+            db.add(Config(clave=k, valor=v))
+    await db.commit()
+    return {"ok": True}
+
+
 class RevisionIn(BaseModel):
     descripcion: str
     grupo: str
@@ -303,7 +330,7 @@ async def revisar_producto(sku: str, d: RevisionIn, _=Depends(admin), db: AsyncS
 
 @router.post("/admin/precios/importar")
 async def importar_precios(archivo: UploadFile = File(...), _=Depends(admin), db: AsyncSession = Depends(get_db)):
-    """Excel o CSV con columnas SKU y Precio (IVA incluido); columna Tipo opcional (equipo, accesorio, refaccion)."""
+    """Excel o CSV con SKU y Precio (IVA incluido) y/o Costo (sin IVA); columna Tipo opcional (equipo, accesorio, refaccion)."""
     raw = await archivo.read()
     filas = []
     if (archivo.filename or "").lower().endswith((".xlsx", ".xlsm")):
@@ -318,34 +345,46 @@ async def importar_precios(archivo: UploadFile = File(...), _=Depends(admin), db
     enc = [str(c or "").strip().lower() for c in filas[0]]
     try:
         i_sku = next(i for i, c in enumerate(enc) if c in ("sku", "codigo", "clave"))
-        i_pre = next(i for i, c in enumerate(enc) if c.startswith("precio"))
     except StopIteration:
-        raise HTTPException(400, "El archivo debe traer columnas SKU y Precio en la primera fila")
+        raise HTTPException(400, "El archivo debe traer una columna SKU en la primera fila")
+    i_pre = next((i for i, c in enumerate(enc) if c.startswith("precio")), None)
+    i_cos = next((i for i, c in enumerate(enc) if c.startswith("costo")), None)
+    if i_pre is None and i_cos is None:
+        raise HTTPException(400, "El archivo debe traer una columna Precio y/o una columna Costo")
     i_tipo = next((i for i, c in enumerate(enc) if c == "tipo"), None)
     norm = {"equipo": "equipo", "equipos": "equipo", "accesorio": "accesorio", "accesorios": "accesorio",
             "refaccion": "refaccion", "refacciones": "refaccion", "refacción": "refaccion"}
-    ok, omitidos = 0, []
+    def num(v):
+        x = float(str(v).replace("$", "").replace(",", "").strip())
+        assert x > 0
+        return x
+
+    ok, omitidos, con_costo = 0, [], 0
     for f in filas[1:]:
-        if len(f) <= max(i_sku, i_pre) or f[i_sku] in (None, ""):
+        if len(f) <= i_sku or f[i_sku] in (None, ""):
             continue
         sku = str(f[i_sku]).strip()
-        try:
-            precio = float(str(f[i_pre]).replace("$", "").replace(",", "").strip())
-            assert precio > 0
-        except Exception:
-            omitidos.append(f"{sku}: precio no válido")
-            continue
         p = await db.get(Producto, sku)
         if not p:
             omitidos.append(f"{sku}: SKU no existe en el catalogo")
             continue
-        p.precio_lista = precio
+        tocado = False
+        for idx, campo, nombre in ((i_pre, "precio_lista", "precio"), (i_cos, "costo", "costo")):
+            if idx is None or idx >= len(f) or f[idx] in (None, ""):
+                continue
+            try:
+                setattr(p, campo, num(f[idx]))
+                tocado = True
+                con_costo += campo == "costo"
+            except Exception:
+                omitidos.append(f"{sku}: {nombre} no válido")
         if i_tipo is not None and i_tipo < len(f) and f[i_tipo]:
             t = norm.get(str(f[i_tipo]).strip().lower())
             if t:
                 p.tipo = t
+                tocado = True
             else:
-                omitidos.append(f"{sku}: tipo '{f[i_tipo]}' no válido (equipo, accesorio o refaccion); se actualizó solo el precio")
-        ok += 1
+                omitidos.append(f"{sku}: tipo '{f[i_tipo]}' no válido (equipo, accesorio o refaccion)")
+        ok += tocado
     await db.commit()
-    return {"actualizados": ok, "omitidos": len(omitidos), "detalle_omitidos": omitidos[:50]}
+    return {"actualizados": ok, "costos": con_costo, "omitidos": len(omitidos), "detalle_omitidos": omitidos[:50]}

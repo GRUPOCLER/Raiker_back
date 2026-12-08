@@ -3,7 +3,7 @@ from zoneinfo import ZoneInfo
 from decimal import Decimal
 from sqlalchemy import select, update, text
 from sqlalchemy.ext.asyncio import AsyncSession
-from .models import Contador, Margen, Solicitud, Bitacora, Producto, Preautorizado
+from .models import Contador, Margen, Solicitud, Bitacora, Producto, Preautorizado, Config
 
 MX = ZoneInfo("America/Mexico_City")
 
@@ -82,3 +82,52 @@ async def evaluar_preautorizado(db: AsyncSession, partidas, descuento) -> dict:
     topado = dentro and lim is not None and d > lim
     return {"maximo": float(maximo), "aplica": bool(dentro and not topado), "excede_margen": bool(topado),
             "limite_margen": float(lim) if lim is not None else None, "detalle": detalle}
+
+
+# ---------- semaforo de margen ----------
+IVA = 1.16
+CONFIG_DEF = {"margen_minimo": 0.0, "margen_recomendado": 10.0}
+ORDEN = {"verde": 0, "amarillo": 1, "rojo": 2}
+
+
+async def config_semaforo(db: AsyncSession) -> dict:
+    out = dict(CONFIG_DEF)
+    for c in (await db.execute(select(Config))).scalars():
+        if c.clave in out:
+            out[c.clave] = float(c.valor)
+    return out
+
+
+async def evaluar_semaforo(db: AsyncSession, partidas, porcentaje: float, total, limite) -> dict:
+    """Margen de cada partida con el descuento `porcentaje` aplicado.
+    Costo sin IVA; precio de la solicitud con IVA. Rojo: margen < minimo (p. ej. bajo costo).
+    Amarillo: margen < recomendado o descuento arriba del maximo por margen. Verde: lo demas."""
+    cfg = await config_semaforo(db)
+    costos = {sku: (float(c) if c is not None else None) for sku, c in
+              (await db.execute(select(Producto.sku, Producto.costo).where(Producto.sku.in_([p.sku for p in partidas])))).all()}
+    filas, ing, uti, sin_costo = [], 0.0, 0.0, 0
+    for p in partidas:
+        costo = costos.get(p.sku)
+        if costo is None:
+            sin_costo += 1
+            filas.append({"sku": p.sku, "color": "sin_costo", "margen_pct": None})
+            continue
+        pd_ = float(p.precio) / IVA * (1 - porcentaje / 100)
+        m = (pd_ - costo) / pd_ * 100 if pd_ > 0 else -100.0
+        col = "rojo" if m < cfg["margen_minimo"] else "amarillo" if m < cfg["margen_recomendado"] else "verde"
+        ing += pd_ * float(p.cantidad)
+        uti += (pd_ - costo) * float(p.cantidad)
+        filas.append({"sku": p.sku, "color": col, "margen_pct": round(m, 1)})
+    color = max((f["color"] for f in filas if f["color"] in ORDEN), key=ORDEN.get, default=None)
+    exceso = limite is not None and float(total) * porcentaje / 100 > float(limite)
+    if exceso and (color is None or ORDEN[color] < 1):
+        color = "amarillo"
+    razones = []
+    if any(f["color"] == "rojo" for f in filas):
+        razones.append(f"Hay productos con margen menor al mínimo ({cfg['margen_minimo']:g} %).")
+    if any(f["color"] == "amarillo" for f in filas):
+        razones.append(f"Hay productos con margen menor al recomendado ({cfg['margen_recomendado']:g} %).")
+    if exceso:
+        razones.append("El descuento supera el máximo permitido por margen.")
+    return {"color": color or "sin_datos", "margen_pct": round(uti / ing * 100, 1) if ing else None, "exceso": exceso,
+            "sin_costo": sin_costo, "partidas": filas, "razones": razones, "config": cfg}

@@ -45,6 +45,7 @@ class Producto(Base):
     revisar: Mapped[bool] = mapped_column(Boolean, default=False)
     tipo: Mapped[str] = mapped_column(String(12), default="equipo")  # equipo | accesorio | refaccion
     precio_lista: Mapped[float | None] = mapped_column(Numeric(14, 2), nullable=True)  # IVA incluido
+    costo: Mapped[float | None] = mapped_column(Numeric(14, 2), nullable=True)  # SIN IVA
 
 
 class Margen(Base):
@@ -68,6 +69,13 @@ class Preautorizado(Base):
     desde: Mapped[date | None] = mapped_column(Date, nullable=True)
     hasta: Mapped[date | None] = mapped_column(Date, nullable=True)
     activo: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+class Config(Base):
+    """Parametros numericos editables por el admin (semaforo de margen)."""
+    __tablename__ = "config"
+    clave: Mapped[str] = mapped_column(String(40), primary_key=True)
+    valor: Mapped[float] = mapped_column(Numeric(8, 2))
 
 
 class Contador(Base):
@@ -97,6 +105,8 @@ class Solicitud(Base):
     motivo_rechazo: Mapped[str | None] = mapped_column(Text, nullable=True)
     monto_autorizado: Mapped[float | None] = mapped_column(Numeric(14, 2), nullable=True)
     exceso_confirmado: Mapped[bool] = mapped_column(Boolean, default=False)
+    semaforo: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    margen_pct: Mapped[float | None] = mapped_column(Numeric(6, 2), nullable=True)
     limite_monto: Mapped[float | None] = mapped_column(Numeric(14, 2), nullable=True)
     validada_por: Mapped[int | None] = mapped_column(ForeignKey("usuarios.id"), nullable=True)
     validada_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

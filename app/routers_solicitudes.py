@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .database import get_db
 from .models import Solicitud, Partida, Bitacora, Usuario, Sucursal, Producto
 from .seguridad import usuario_actual, exigir
-from .servicios import siguiente_folio, limite_monto, registrar, vencer, ahora, fin_del_dia, evaluar_preautorizado
+from .servicios import siguiente_folio, limite_monto, registrar, vencer, ahora, fin_del_dia, evaluar_preautorizado, evaluar_semaforo
 
 router = APIRouter(prefix="/api", tags=["solicitudes"])
 D = Decimal
@@ -222,6 +222,8 @@ async def detalle(sid: int, u: Usuario = Depends(usuario_actual), db: AsyncSessi
         lim = await limite_monto(db, s.partidas)
         d["ref_preautorizado_pct"] = pct(pre["maximo"], s.total) if pre["maximo"] else None
         d["ref_limite_pct"] = pct(lim, s.total) if lim is not None else None
+    if u.rol != "sucursal":  # el margen es informacion interna: la sucursal no lo ve
+        d["semaforo"], d["margen_pct"] = s.semaforo, float(s.margen_pct) if s.margen_pct is not None else None
     d["puede_validar"] = u.rol in ("gerente", "admin") and s.estado == "guardada" and s.creada_por != u.id
     d["puede_aplicar"] = u.rol in ("encargado", "admin") and s.estado == "autorizada"
     d["puede_corregir_datos"] = d["puede_validar"]
@@ -247,6 +249,15 @@ async def corregir_datos(sid: int, d: DatosIn, u: Usuario = Depends(usuario_actu
     return {"ok": True, "cambios": len(cambios)}
 
 
+@router.get("/solicitudes/{sid}/semaforo")
+async def semaforo(sid: int, pct: float = 0, u: Usuario = Depends(usuario_actual), db: AsyncSession = Depends(get_db)):
+    exigir(u, "gerente", "encargado", "consulta")
+    s = await cargar(db, sid, u)
+    if not (0 <= pct <= 100):
+        raise HTTPException(400, "Porcentaje fuera de rango")
+    return await evaluar_semaforo(db, s.partidas, pct, s.total, await limite_monto(db, s.partidas))
+
+
 @router.post("/solicitudes/{sid}/validar")
 async def validar(sid: int, d: ValidarIn, u: Usuario = Depends(usuario_actual), db: AsyncSession = Depends(get_db)):
     exigir(u, "gerente")
@@ -266,18 +277,23 @@ async def validar(sid: int, d: ValidarIn, u: Usuario = Depends(usuario_actual), 
             raise HTTPException(400, "Captura el porcentaje de descuento (mayor a 0 y hasta 100)")
         monto = (s.total * D(str(d.porcentaje)) / 100).quantize(D("0.01"))
         lim = await limite_monto(db, s.partidas)
+        sem = await evaluar_semaforo(db, s.partidas, d.porcentaje, s.total, lim)
+        if sem["color"] == "rojo":
+            raise HTTPException(400, "Semáforo en rojo: con este porcentaje la venta queda por debajo del margen mínimo. No se puede autorizar; baja el porcentaje o rechaza la solicitud.")
         exceso = lim is not None and monto > lim
-        if exceso and not d.confirmar_exceso:
-            raise HTTPException(409, {"codigo": "exceso_margen", "limite": float(lim),
-                                      "mensaje": f"El descuento supera el máximo por margen (${lim:,.2f}, {pct(lim, s.total)} %)."})
+        if sem["color"] == "amarillo" and not d.confirmar_exceso:
+            raise HTTPException(409, {"codigo": "exceso_margen", "limite": float(lim) if lim is not None else None,
+                                      "mensaje": "Semáforo en amarillo, descuento no recomendado: " + " ".join(sem["razones"])})
         pre = await evaluar_preautorizado(db, s.partidas, monto)
-        s.estado, s.monto_autorizado, s.limite_monto, s.exceso_confirmado = "autorizada", monto, lim, bool(exceso)
+        s.estado, s.monto_autorizado, s.limite_monto, s.exceso_confirmado = "autorizada", monto, lim, sem["color"] == "amarillo"
+        s.semaforo, s.margen_pct = sem["color"], sem["margen_pct"]
         s.preautorizada = bool(pre["aplica"])
         s.validada_por, s.validada_en = u.id, ahora()
         s.vence_en = fin_del_dia(s.validada_en)
         await registrar(db, s.id, u.nombre, "autorizada",
                         f"Descuento {d.porcentaje:g} % = ${monto:,.2f}" + ("; dentro de lo preautorizado" if pre["aplica"] else "")
-                        + ("; excede el margen, confirmado" if exceso else ""))
+                        + (f"; semáforo {sem['color']}" + (f", margen {sem['margen_pct']} %" if sem["margen_pct"] is not None else ""))
+                        + ("; no recomendado, confirmado por el gerente" if sem["color"] == "amarillo" else ""))
     else:
         raise HTTPException(400, "Acción no válida")
     await db.commit()
