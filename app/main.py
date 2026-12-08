@@ -39,22 +39,44 @@ async def sembrar():
 
 async def ciclo_vencimiento():
     while True:
+        await asyncio.sleep(60)
+        if ESTADO["bd"] != "ok":
+            continue
         try:
             async with AsyncSessionLocal() as db:
                 await vencer(db)
         except Exception as e:  # noqa
             print("vencimiento:", e)
-        await asyncio.sleep(300)
+        await asyncio.sleep(240)
+
+
+ESTADO = {"bd": "iniciando", "error": None}
+
+
+async def iniciar_bd():
+    """No bloquea el arranque: reintenta hasta que la BD responda, para que el healthcheck de Railway pase."""
+    for i in range(30):
+        try:
+            async with engine.begin() as c:
+                await c.run_sync(Base.metadata.create_all)
+            await sembrar()
+            ESTADO.update(bd="ok", error=None)
+            return
+        except Exception as e:  # noqa
+            ESTADO.update(bd="error", error=f"{type(e).__name__}: {str(e)[:300]}")
+            print("BD no disponible (intento %d): %s" % (i + 1, ESTADO["error"]), flush=True)
+            await asyncio.sleep(5)
 
 
 @asynccontextmanager
 async def lifespan(app):
-    async with engine.begin() as c:
-        await c.run_sync(Base.metadata.create_all)
-    await sembrar()
-    t = asyncio.create_task(ciclo_vencimiento())
+    faltan = [v for v in ("DATABASE_URL", "JWT_SECRET", "ADMIN_PASSWORD") if not os.getenv(v)]
+    if faltan:
+        print("AVISO: faltan variables de entorno:", ", ".join(faltan), flush=True)
+    t1 = asyncio.create_task(iniciar_bd())
+    t2 = asyncio.create_task(ciclo_vencimiento())
     yield
-    t.cancel()
+    t1.cancel(); t2.cancel()
 
 
 app = FastAPI(title="Raiker - Solicitud de descuentos", lifespan=lifespan)
@@ -67,3 +89,10 @@ for r in (routers_auth.router, routers_admin.router, routers_solicitudes.router)
 @app.get("/")
 async def salud():
     return {"ok": True}
+
+
+@app.get("/api/salud")
+async def salud_detalle():
+    """Diagnostico sin secretos: que variables existen y si la BD responde."""
+    return {"bd": ESTADO["bd"], "error_bd": ESTADO["error"],
+            "variables": {v: bool(os.getenv(v)) for v in ("DATABASE_URL", "JWT_SECRET", "ADMIN_PASSWORD", "CORS_ORIGINS")}}
