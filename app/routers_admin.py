@@ -49,7 +49,7 @@ class UsuarioIn(BaseModel):
 
 def validar_usuario(d: UsuarioIn):
     if d.rol not in ROLES:
-        raise HTTPException(400, "Rol no valido")
+        raise HTTPException(400, "Rol no válido")
     if d.rol in ("sucursal", "gerente") and not d.sucursal_id:
         raise HTTPException(400, "Este rol requiere una sucursal")
     if d.rol == "encargado" and not d.zona_id:
@@ -79,7 +79,7 @@ async def un_gerente(db, d: UsuarioIn, uid: int | None):
 async def crear_usuario(d: UsuarioIn, _=Depends(admin), db: AsyncSession = Depends(get_db)):
     validar_usuario(d)
     if not d.password or len(d.password) < 8:
-        raise HTTPException(400, "La contrasena inicial debe tener al menos 8 caracteres")
+        raise HTTPException(400, "La contraseña inicial debe tener al menos 8 caracteres")
     nom = d.usuario.strip().lower()
     if (await db.execute(select(Usuario.id).where(Usuario.usuario == nom))).first():
         raise HTTPException(400, "Ese usuario ya existe")
@@ -103,7 +103,7 @@ async def editar_usuario(uid: int, d: UsuarioIn, a=Depends(admin), db: AsyncSess
     u.nombre, u.correo, u.rol, u.sucursal_id, u.zona_id, u.activo = d.nombre.strip(), d.correo, d.rol, d.sucursal_id, d.zona_id, d.activo
     if d.password:
         if len(d.password) < 8:
-            raise HTTPException(400, "La contrasena debe tener al menos 8 caracteres")
+            raise HTTPException(400, "La contraseña debe tener al menos 8 caracteres")
         u.password_hash, u.debe_cambiar = hash_pw(d.password), True
     await db.commit()
     return out(u)
@@ -236,7 +236,7 @@ async def importar_precios(archivo: UploadFile = File(...), _=Depends(admin), db
             precio = float(str(f[i_pre]).replace("$", "").replace(",", "").strip())
             assert precio > 0
         except Exception:
-            omitidos.append(f"{sku}: precio no valido")
+            omitidos.append(f"{sku}: precio no válido")
             continue
         p = await db.get(Producto, sku)
         if not p:

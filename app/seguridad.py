@@ -32,11 +32,11 @@ def crear_token(uid: int) -> str:
 async def usuario_actual(cred: HTTPAuthorizationCredentials | None = Depends(bearer),
                          db: AsyncSession = Depends(get_db)) -> Usuario:
     if not cred:
-        raise HTTPException(401, "Sesion requerida")
+        raise HTTPException(401, "Sesión requerida")
     try:
         uid = int(jwt.decode(cred.credentials, SECRET, [ALG])["sub"])
     except (JWTError, KeyError, ValueError):
-        raise HTTPException(401, "Sesion vencida")
+        raise HTTPException(401, "Sesión vencida")
     u = (await db.execute(select(Usuario).where(Usuario.id == uid))).scalar_one_or_none()
     if not u or not u.activo:
         raise HTTPException(401, "Usuario inactivo")
@@ -45,4 +45,4 @@ async def usuario_actual(cred: HTTPAuthorizationCredentials | None = Depends(bea
 
 def exigir(u: Usuario, *roles: str):
     if u.rol not in roles and u.rol != "admin":
-        raise HTTPException(403, "No tienes permiso para esta accion")
+        raise HTTPException(403, "No tienes permiso para esta acción")

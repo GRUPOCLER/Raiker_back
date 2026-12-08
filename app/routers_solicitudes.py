@@ -112,7 +112,7 @@ async def cargar(db, sid, u) -> Solicitud:
 def limpiar_tel(t: str) -> str:
     dig = re.sub(r"\D", "", t or "")
     if len(dig) < 10:
-        raise HTTPException(400, "El telefono debe tener al menos 10 digitos")
+        raise HTTPException(400, "El teléfono debe tener al menos 10 digitos")
     return t.strip()
 
 
@@ -123,7 +123,7 @@ async def crear(d: SolicitudIn, u: Usuario = Depends(usuario_actual), db: AsyncS
     if not sid:
         raise HTTPException(400, "Falta la sucursal")
     if not d.cliente.strip():
-        raise HTTPException(400, "Escribe el nombre o razon social del cliente")
+        raise HTTPException(400, "Escribe el nombre o razón social del cliente")
     tel = limpiar_tel(d.telefono)
     if not d.partidas:
         raise HTTPException(400, "Agrega al menos un producto")
@@ -136,7 +136,7 @@ async def crear(d: SolicitudIn, u: Usuario = Depends(usuario_actual), db: AsyncS
                                 cantidad=p.cantidad, precio=p.precio, grupo=pr.grupo if pr else None,
                                 familia=pr.familia if pr else None))
         if not pr and not p.descripcion.strip():
-            raise HTTPException(400, f"{p.sku}: SKU fuera de catalogo, escribe la descripcion")
+            raise HTTPException(400, f"{p.sku}: SKU fuera de catálogo, escribe la descripción")
     total = total_de(partidas)
     if d.descuento_sugerido <= 0 or D(str(d.descuento_sugerido)) > total:
         raise HTTPException(400, "El descuento sugerido debe ser mayor a cero y no superar el total")
@@ -241,9 +241,9 @@ async def validar(sid: int, d: ValidarIn, u: Usuario = Depends(usuario_actual), 
     exigir(u, "gerente")
     s = await cargar(db, sid, u)
     if s.creada_por == u.id:
-        raise HTTPException(403, "No puedes validar una solicitud que capturaste tu")
+        raise HTTPException(403, "No puedes validar una solicitud que capturaste tú")
     if s.estado != "pendiente":
-        raise HTTPException(400, f"La solicitud ya esta {s.estado}")
+        raise HTTPException(400, f"La solicitud ya está {s.estado}")
     if d.accion == "rechazar":
         if not (d.motivo or "").strip():
             raise HTTPException(400, "El motivo del rechazo es obligatorio")
@@ -260,7 +260,7 @@ async def validar(sid: int, d: ValidarIn, u: Usuario = Depends(usuario_actual), 
         exceso = lim is not None and monto > lim
         if exceso and not d.confirmar_exceso:
             raise HTTPException(409, {"codigo": "exceso_margen", "limite": float(lim),
-                                      "mensaje": f"El monto supera el maximo por margen (${lim:,.2f})."})
+                                      "mensaje": f"El monto supera el máximo por margen (${lim:,.2f})."})
         if monto > s.descuento_sugerido and not d.confirmar_exceso:
             raise HTTPException(409, {"codigo": "mayor_a_sugerido", "sugerido": float(s.descuento_sugerido),
                                       "mensaje": "El monto es mayor al descuento sugerido por la sucursal."})
@@ -270,7 +270,7 @@ async def validar(sid: int, d: ValidarIn, u: Usuario = Depends(usuario_actual), 
         await registrar(db, s.id, u.nombre, "autorizada",
                         f"Monto autorizado ${monto:,.2f} ({pct(monto, s.total)} %)" + ("; excede el margen, confirmado" if exceso else ""))
     else:
-        raise HTTPException(400, "Accion no valida")
+        raise HTTPException(400, "Acción no válida")
     await db.commit()
     return {"ok": True, "estado": s.estado}
 
@@ -281,11 +281,11 @@ async def aplicar(sid: int, d: AplicarIn, u: Usuario = Depends(usuario_actual), 
     await vencer(db)
     s = await cargar(db, sid, u)
     if s.estado == "vencida":
-        raise HTTPException(400, "La autorizacion vencio; la sucursal debe solicitar de nuevo")
+        raise HTTPException(400, "La autorización venció; la sucursal debe solicitar de nuevo")
     if s.estado != "autorizada":
-        raise HTTPException(400, f"La solicitud esta {s.estado}")
+        raise HTTPException(400, f"La solicitud está {s.estado}")
     if not d.folio_r1.strip():
-        raise HTTPException(400, "Captura el folio de la operacion en R1")
+        raise HTTPException(400, "Captura el folio de la operación en R1")
     if d.fecha_aplicacion > ahora().date():
         raise HTTPException(400, "La fecha de aplicacion no puede ser futura")
     s.estado, s.aplicada_por, s.aplicada_en = "aplicada", u.id, ahora()

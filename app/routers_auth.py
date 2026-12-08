@@ -28,7 +28,7 @@ def perfil(u: Usuario, suc: str | None):
 async def login(d: LoginIn, db: AsyncSession = Depends(get_db)):
     u = (await db.execute(select(Usuario).where(Usuario.usuario == d.usuario.strip().lower()))).scalar_one_or_none()
     if not u or not u.activo or not check_pw(d.password, u.password_hash):
-        raise HTTPException(401, "Usuario o contrasena incorrectos")
+        raise HTTPException(401, "Usuario o contraseña incorrectos")
     s = await db.get(Sucursal, u.sucursal_id) if u.sucursal_id else None
     return {"token": crear_token(u.id), "usuario": perfil(u, s.nombre if s else None)}
 
@@ -42,9 +42,9 @@ async def yo(u: Usuario = Depends(usuario_actual), db: AsyncSession = Depends(ge
 @router.post("/cambiar-password")
 async def cambiar(d: CambioIn, u: Usuario = Depends(usuario_actual), db: AsyncSession = Depends(get_db)):
     if not check_pw(d.actual, u.password_hash):
-        raise HTTPException(400, "La contrasena actual no coincide")
+        raise HTTPException(400, "La contraseña actual no coincide")
     if len(d.nueva) < 8:
-        raise HTTPException(400, "La contrasena nueva debe tener al menos 8 caracteres")
+        raise HTTPException(400, "La contraseña nueva debe tener al menos 8 caracteres")
     u.password_hash = hash_pw(d.nueva)
     u.debe_cambiar = False
     await db.commit()

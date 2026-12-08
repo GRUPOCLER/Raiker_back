@@ -52,7 +52,7 @@ async def vencer(db: AsyncSession) -> int:
                          .values(estado="vencida").returning(Solicitud.id))
     ids = [x[0] for x in r.all()]
     for i in ids:
-        await registrar(db, i, "sistema", "vencida", "No se aplico el mismo dia de la autorizacion")
+        await registrar(db, i, "sistema", "vencida", "No se aplicó el mismo día de la autorización")
     if ids:
         await db.commit()
     return len(ids)
