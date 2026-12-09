@@ -169,13 +169,15 @@ async def lista(vista: str = "mias", estado: str | None = None, q: str = "", suc
     qs = select(Solicitud).order_by(Solicitud.id.desc()).limit(limite)
     if u.rol in ("sucursal", "gerente"):
         qs = qs.where(Solicitud.sucursal_id == u.sucursal_id)
-        if vista == "mias":
-            qs = qs.where(Solicitud.creada_por == u.id)
+    if vista == "mias" and u.rol in ("sucursal", "gerente", "admin"):
+        qs = qs.where(Solicitud.creada_por == u.id)
     elif u.rol == "encargado":
         qs = qs.where(Solicitud.sucursal_id.in_(await zona_sucursales(db, u)))
     if vista == "validar":
         exigir(u, "gerente")
-        qs = qs.where(Solicitud.estado == "guardada", Solicitud.creada_por != u.id)
+        qs = qs.where(Solicitud.estado == "guardada")
+        if u.rol != "admin":  # el admin puede validar las suyas para probar el flujo completo
+            qs = qs.where(Solicitud.creada_por != u.id)
     elif vista == "aplicar":
         exigir(u, "encargado")
         qs = qs.where(Solicitud.estado == "autorizada")
@@ -193,13 +195,16 @@ async def lista(vista: str = "mias", estado: str | None = None, q: str = "", suc
 async def resumen(u: Usuario = Depends(usuario_actual), db: AsyncSession = Depends(get_db)):
     await vencer(db)
     out = {"por_validar": 0, "por_aplicar": 0, "rechazadas": 0}
+    if u.rol == "admin":
+        out["por_validar"] = (await db.execute(select(func.count()).select_from(Solicitud).where(Solicitud.estado == "guardada"))).scalar_one()
+        out["por_aplicar"] = (await db.execute(select(func.count()).select_from(Solicitud).where(Solicitud.estado == "autorizada"))).scalar_one()
     if u.rol == "gerente":
         out["por_validar"] = (await db.execute(select(func.count()).select_from(Solicitud).where(
             Solicitud.sucursal_id == u.sucursal_id, Solicitud.estado == "guardada", Solicitud.creada_por != u.id))).scalar_one()
     if u.rol == "encargado":
         out["por_aplicar"] = (await db.execute(select(func.count()).select_from(Solicitud).where(
             Solicitud.sucursal_id.in_(await zona_sucursales(db, u)), Solicitud.estado == "autorizada"))).scalar_one()
-    if u.rol in ("sucursal", "gerente"):
+    if u.rol in ("sucursal", "gerente", "admin"):
         out["rechazadas"] = (await db.execute(select(func.count()).select_from(Solicitud).where(
             Solicitud.creada_por == u.id, Solicitud.estado == "rechazada"))).scalar_one()
     return out
@@ -224,7 +229,7 @@ async def detalle(sid: int, u: Usuario = Depends(usuario_actual), db: AsyncSessi
         d["ref_limite_pct"] = pct(lim, s.total) if lim is not None else None
     if u.rol != "sucursal":  # el margen es informacion interna: la sucursal no lo ve
         d["semaforo"], d["margen_pct"] = s.semaforo, float(s.margen_pct) if s.margen_pct is not None else None
-    d["puede_validar"] = u.rol in ("gerente", "admin") and s.estado == "guardada" and s.creada_por != u.id
+    d["puede_validar"] = s.estado == "guardada" and (u.rol == "admin" or (u.rol == "gerente" and s.creada_por != u.id))
     d["puede_aplicar"] = u.rol in ("encargado", "admin") and s.estado == "autorizada"
     d["puede_corregir_datos"] = d["puede_validar"]
     return d
@@ -234,7 +239,7 @@ async def detalle(sid: int, u: Usuario = Depends(usuario_actual), db: AsyncSessi
 async def corregir_datos(sid: int, d: DatosIn, u: Usuario = Depends(usuario_actual), db: AsyncSession = Depends(get_db)):
     exigir(u, "gerente")
     s = await cargar(db, sid, u)
-    if s.estado != "guardada" or s.creada_por == u.id:
+    if s.estado != "guardada" or (s.creada_por == u.id and u.rol != "admin"):
         raise HTTPException(400, "Solo puedes corregir datos de solicitudes guardadas que no capturaste")
     nuevo = {"cliente": d.cliente.strip(), "telefono": limpiar_tel(d.telefono), "correo": d.correo or None,
              "rfc": (d.rfc or "").strip().upper() or None, "cp": limpiar_cp(d.cp)}
@@ -262,7 +267,7 @@ async def semaforo(sid: int, pct: float = 0, u: Usuario = Depends(usuario_actual
 async def validar(sid: int, d: ValidarIn, u: Usuario = Depends(usuario_actual), db: AsyncSession = Depends(get_db)):
     exigir(u, "gerente")
     s = await cargar(db, sid, u)
-    if s.creada_por == u.id:
+    if s.creada_por == u.id and u.rol != "admin":
         raise HTTPException(403, "No puedes validar una solicitud que capturaste tú")
     if s.estado != "guardada":
         raise HTTPException(400, f"La solicitud ya está {s.estado}")
