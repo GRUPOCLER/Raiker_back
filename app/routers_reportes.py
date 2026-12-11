@@ -109,7 +109,7 @@ async def reporte(mes: str = "", nivel: str = "", supervisor: str = "", sucursal
         if not en_alcance(a) or (not ver_red and canal != "sucursal"):
             continue
         k = a.nombre if a and a.nombre else l.almacen
-        s = suc.setdefault(k, {"sucursal": k, "supervisor": a.supervisor if a else None, "clasificacion": a.clasificacion if a else None, "canal": canal, "neto": 0.0, "docs": defaultdict(float)})
+        s = suc.setdefault(k, {"sucursal": k, "supervisor": a.supervisor if a else None, "clasificacion": a.clasificacion if a else None, "estatus": (a.estatus if a else None), "tipo": (a.tipo if a else None), "canal": canal, "neto": 0.0, "docs": defaultdict(float)})
         s["neto"] += t
         s["docs"][(l.serie, l.doc_entry)] += t
         dia[l.fecha.isoformat()] += t
@@ -129,7 +129,7 @@ async def reporte(mes: str = "", nivel: str = "", supervisor: str = "", sucursal
     for s in suc.values():
         tk = tickets(s["docs"])
         pr = pres.get(norm(s["sucursal"])) if s["canal"] == "sucursal" else None
-        filas.append({"sucursal": s["sucursal"], "supervisor": s["supervisor"], "clasificacion": s["clasificacion"], "canal": s["canal"], "neto": round(s["neto"], 2),
+        filas.append({"sucursal": s["sucursal"], "supervisor": s["supervisor"], "clasificacion": s["clasificacion"], "abierta": not ("cerrada" in norm(s["tipo"]) or norm(s["estatus"]) == "inactiva"), "canal": s["canal"], "neto": round(s["neto"], 2),
                       "tickets": tk, "ticket_prom": round(s["neto"] / tk, 2) if tk else None, "presupuesto": pr,
                       "avance": round(s["neto"] / pr * 100, 1) if pr else None,
                       "vs_esperado": round(s["neto"] / (pr * esperado) * 100, 1) if pr else None})
@@ -261,6 +261,14 @@ async def anual(anio: int = 0, nivel: str = "", supervisor: str = "", sucursal: 
         a = next((x for x in maestro.values() if norm(x.nombre) == norm(suc_)), None)
         if a is not None and en_alcance(a) and canal_de(a) == "sucursal":
             pres[mes.month] += float(monto)
+    mmd = func.date_trunc("month", VentaLinea.fecha).label("m")
+    doc = (select(mmd, VentaLinea.almacen.label("a"), VentaLinea.serie.label("se"), VentaLinea.doc_entry.label("de"), func.sum(VentaLinea.precio_total).label("t"))
+           .group_by(mmd, VentaLinea.almacen, VentaLinea.serie, VentaLinea.doc_entry).subquery())
+    tk_mes = defaultdict(int)
+    for m_, a_, n_ in (await db.execute(select(doc.c.m, doc.c.a, func.count()).where(doc.c.t > 0).group_by(doc.c.m, doc.c.a))).all():
+        a = maestro.get(a_)
+        if a is not None and canal_de(a) == "sucursal" and en_alcance(a):
+            tk_mes[(m_.year, m_.month)] += n_
     meses, cerrados = [], []
     for mth in range(1, 13):
         k, kp_ = (y, mth), (ant, mth)
@@ -270,7 +278,8 @@ async def anual(anio: int = 0, nivel: str = "", supervisor: str = "", sucursal: 
         if act is not None and not parcial:
             cerrados.append(mth)
         meses.append({"mes": mth, "nombre": MESES[mth - 1], "actual": act, "anterior": prev, "parcial": parcial, "fuente": fuente.get(k), "fuente_anterior": fuente.get(kp_),
-                      "presupuesto": round(pres[mth], 2) if mth in pres else None,
+                      "presupuesto": round(pres[mth], 2) if mth in pres else None, "tickets": tk_mes.get(k) if fuente.get(k) == "sap" else None,
+                      "ticket_prom": round(act / tk_mes[k], 2) if act is not None and fuente.get(k) == "sap" and tk_mes.get(k) else None,
                       "var_pct": round((act / prev - 1) * 100, 1) if act is not None and prev and not parcial else None})
     acum = sum(m["actual"] for m in meses if m["mes"] in cerrados)
     acum_ant = sum(m["anterior"] or 0 for m in meses if m["mes"] in cerrados)

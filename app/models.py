@@ -214,3 +214,12 @@ class VentaHistorica(Base):
     sucursal: Mapped[str] = mapped_column(String(80), index=True)
     mes: Mapped[date] = mapped_column(Date, index=True)
     monto: Mapped[float] = mapped_column(Numeric(16, 2))
+
+
+class SkuInfo(Base):
+    """Costo y categoria por SKU para rentabilidad (matriz de productos). Costo SIN IVA. Si el SKU existe en el catalogo de descuentos, tambien se actualiza ahi."""
+    __tablename__ = "sku_info"
+    sku: Mapped[str] = mapped_column(String(60), primary_key=True)
+    costo: Mapped[float | None] = mapped_column(Numeric(16, 4), nullable=True)
+    categoria: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    actualizado: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
