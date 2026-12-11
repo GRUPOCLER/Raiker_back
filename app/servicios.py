@@ -3,7 +3,15 @@ from zoneinfo import ZoneInfo
 from decimal import Decimal
 from sqlalchemy import select, update, text
 from sqlalchemy.ext.asyncio import AsyncSession
-from .models import Contador, Margen, Solicitud, Bitacora, Producto, Preautorizado, Config
+from .models import Margen, Solicitud, Bitacora, Producto, Preautorizado, Config
+
+# Roles que pueden ver costos, margenes y limites. Sucursal, gerente, encargado y supervisor solo ven el semaforo.
+ROLES_MARGEN = ("admin", "consulta", "director_general", "director_comercial")
+
+
+def ve_margen(u) -> bool:
+    return u.rol in ROLES_MARGEN
+
 
 MX = ZoneInfo("America/Mexico_City")
 
@@ -131,3 +139,16 @@ async def evaluar_semaforo(db: AsyncSession, partidas, porcentaje: float, total,
         razones.append("El descuento supera el máximo permitido por margen.")
     return {"color": color or "sin_datos", "margen_pct": round(uti / ing * 100, 1) if ing else None, "exceso": exceso,
             "sin_costo": sin_costo, "partidas": filas, "razones": razones, "config": cfg}
+
+
+def sanear_semaforo(sem: dict, u) -> dict:
+    """Quien no ve margenes recibe solo el color y mensajes sin cifras."""
+    if ve_margen(u):
+        return sem
+    razones = []
+    if sem["color"] == "rojo":
+        razones.append("Con este descuento la venta no es viable.")
+    elif sem["color"] == "amarillo":
+        razones.append("Con este descuento la venta es viable solo con autorización expresa; no se recomienda.")
+    return {"color": sem["color"], "sin_costo": sem["sin_costo"], "razones": razones,
+            "partidas": [{"sku": f["sku"], "color": f["color"]} for f in sem["partidas"]]}

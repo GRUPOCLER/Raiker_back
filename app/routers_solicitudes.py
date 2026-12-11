@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .database import get_db
 from .models import Solicitud, Partida, Bitacora, Usuario, Sucursal, Producto
 from .seguridad import usuario_actual, exigir
-from .servicios import siguiente_folio, limite_monto, registrar, vencer, ahora, fin_del_dia, evaluar_preautorizado, evaluar_semaforo
+from .servicios import siguiente_folio, limite_monto, registrar, vencer, ahora, fin_del_dia, evaluar_preautorizado, evaluar_semaforo, ve_margen, sanear_semaforo
 
 router = APIRouter(prefix="/api", tags=["solicitudes"])
 D = Decimal
@@ -61,7 +61,7 @@ def pct(monto, total):
     return round(float(monto) / float(total) * 100, 2) if total else 0
 
 
-def ser(s: Solicitud, suc: dict, usr: dict, detalle=False):
+def ser(s: Solicitud, suc: dict, usr: dict, detalle=False, margen=False):
     d = {"id": s.id, "folio": s.folio, "creada_en": s.creada_en, "sucursal_id": s.sucursal_id,
          "sucursal": suc.get(s.sucursal_id), "creada_por": usr.get(s.creada_por), "cliente": s.cliente,
          "estado": s.estado, "total": float(s.total),
@@ -71,12 +71,13 @@ def ser(s: Solicitud, suc: dict, usr: dict, detalle=False):
     if detalle:
         d.update({"telefono": s.telefono, "correo": s.correo, "rfc": s.rfc, "cp": s.cp, "preautorizada": s.preautorizada,
                   "comentario": s.comentario, "motivo_rechazo": s.motivo_rechazo,
-                  "limite_monto": float(s.limite_monto) if s.limite_monto is not None else None,
                   "exceso_confirmado": s.exceso_confirmado, "validada_por": usr.get(s.validada_por),
                   "validada_en": s.validada_en, "aplicada_por": usr.get(s.aplicada_por), "aplicada_en": s.aplicada_en,
                   "fecha_aplicacion": s.fecha_aplicacion, "folio_r1": s.folio_r1,
                   "partidas": [{"sku": p.sku, "descripcion": p.descripcion, "cantidad": float(p.cantidad),
                                 "precio": float(p.precio), "tipo": p.tipo, "importe": float(p.cantidad * p.precio)} for p in s.partidas]})
+    if detalle and margen:
+        d["limite_monto"] = float(s.limite_monto) if s.limite_monto is not None else None
     return d
 
 
@@ -105,6 +106,13 @@ async def cargar(db, sid, u) -> Solicitud:
     if not s or not await puede_ver(db, u, s):
         raise HTTPException(404, "Solicitud no encontrada")
     return s
+
+
+def limpiar_bitacora(t: str | None) -> str | None:
+    """Quita cifras de margen de la bitacora (tambien de entradas anteriores a este cambio)."""
+    if not t:
+        return t
+    return re.sub(r",? margen -?\d+(\.\d+)? ?%", "", t)
 
 
 def limpiar_cp(c: str | None) -> str | None:
@@ -215,8 +223,8 @@ async def detalle(sid: int, u: Usuario = Depends(usuario_actual), db: AsyncSessi
     await vencer(db)
     s = await cargar(db, sid, u)
     suc, usr = await mapas(db)
-    d = ser(s, suc, usr, True)
-    d["bitacora"] = [{"en": b.en, "usuario": b.usuario, "accion": b.accion, "detalle": b.detalle}
+    d = ser(s, suc, usr, True, ve_margen(u))
+    d["bitacora"] = [{"en": b.en, "usuario": b.usuario, "accion": b.accion, "detalle": b.detalle if ve_margen(u) else limpiar_bitacora(b.detalle)}
                      for b in (await db.execute(select(Bitacora).where(Bitacora.solicitud_id == sid).order_by(Bitacora.id))).scalars()]
     pv = await db.get(Solicitud, s.previa_id) if s.previa_id else None
     d["previa_folio"] = pv.folio if pv else None
@@ -226,9 +234,12 @@ async def detalle(sid: int, u: Usuario = Depends(usuario_actual), db: AsyncSessi
         pre = await evaluar_preautorizado(db, s.partidas, 0)
         lim = await limite_monto(db, s.partidas)
         d["ref_preautorizado_pct"] = pct(pre["maximo"], s.total) if pre["maximo"] else None
-        d["ref_limite_pct"] = pct(lim, s.total) if lim is not None else None
-    if u.rol != "sucursal":  # el margen es informacion interna: la sucursal no lo ve
-        d["semaforo"], d["margen_pct"] = s.semaforo, float(s.margen_pct) if s.margen_pct is not None else None
+        if ve_margen(u):
+            d["ref_limite_pct"] = pct(lim, s.total) if lim is not None else None
+    if u.rol != "sucursal":  # semaforo para todos menos la sucursal; el margen solo para roles con permiso
+        d["semaforo"] = s.semaforo
+        if ve_margen(u):
+            d["margen_pct"] = float(s.margen_pct) if s.margen_pct is not None else None
     d["puede_validar"] = s.estado == "guardada" and (u.rol == "admin" or (u.rol == "gerente" and s.creada_por != u.id))
     d["puede_aplicar"] = u.rol in ("encargado", "admin") and s.estado == "autorizada"
     d["puede_corregir_datos"] = d["puede_validar"]
@@ -260,7 +271,7 @@ async def semaforo(sid: int, pct: float = 0, u: Usuario = Depends(usuario_actual
     s = await cargar(db, sid, u)
     if not (0 <= pct <= 100):
         raise HTTPException(400, "Porcentaje fuera de rango")
-    return await evaluar_semaforo(db, s.partidas, pct, s.total, await limite_monto(db, s.partidas))
+    return sanear_semaforo(await evaluar_semaforo(db, s.partidas, pct, s.total, await limite_monto(db, s.partidas)), u)
 
 
 @router.post("/solicitudes/{sid}/validar")
@@ -284,11 +295,10 @@ async def validar(sid: int, d: ValidarIn, u: Usuario = Depends(usuario_actual), 
         lim = await limite_monto(db, s.partidas)
         sem = await evaluar_semaforo(db, s.partidas, d.porcentaje, s.total, lim)
         if sem["color"] == "rojo":
-            raise HTTPException(400, "Semáforo en rojo: con este porcentaje la venta queda por debajo del margen mínimo. No se puede autorizar; baja el porcentaje o rechaza la solicitud.")
-        exceso = lim is not None and monto > lim
+            raise HTTPException(400, "Semáforo en rojo: con este porcentaje la venta no es viable. No se puede autorizar; baja el porcentaje o rechaza la solicitud.")
         if sem["color"] == "amarillo" and not d.confirmar_exceso:
-            raise HTTPException(409, {"codigo": "exceso_margen", "limite": float(lim) if lim is not None else None,
-                                      "mensaje": "Semáforo en amarillo, descuento no recomendado: " + " ".join(sem["razones"])})
+            raise HTTPException(409, {"codigo": "exceso_margen",
+                                      "mensaje": "Semáforo en amarillo, descuento no recomendado: " + " ".join(sanear_semaforo(sem, u)["razones"])})
         pre = await evaluar_preautorizado(db, s.partidas, monto)
         s.estado, s.monto_autorizado, s.limite_monto, s.exceso_confirmado = "autorizada", monto, lim, sem["color"] == "amarillo"
         s.semaforo, s.margen_pct = sem["color"], sem["margen_pct"]
@@ -297,7 +307,7 @@ async def validar(sid: int, d: ValidarIn, u: Usuario = Depends(usuario_actual), 
         s.vence_en = fin_del_dia(s.validada_en)
         await registrar(db, s.id, u.nombre, "autorizada",
                         f"Descuento {d.porcentaje:g} % = ${monto:,.2f}" + ("; dentro de lo preautorizado" if pre["aplica"] else "")
-                        + (f"; semáforo {sem['color']}" + (f", margen {sem['margen_pct']} %" if sem["margen_pct"] is not None else ""))
+                        + f"; semáforo {sem['color']}"
                         + ("; no recomendado, confirmado por el gerente" if sem["color"] == "amarillo" else ""))
     else:
         raise HTTPException(400, "Acción no válida")

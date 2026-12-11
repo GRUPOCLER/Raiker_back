@@ -1,4 +1,4 @@
-# Raiker - Solicitud de descuentos (backend)
+# Plataforma Raiker (backend)
 
 FastAPI + SQLAlchemy async + PostgreSQL. Flujo: sucursal solicita -> gerente autoriza o rechaza -> encargado de zona aplica.
 

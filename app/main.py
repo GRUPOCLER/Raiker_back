@@ -89,7 +89,7 @@ async def lifespan(app):
     t1.cancel(); t2.cancel()
 
 
-app = FastAPI(title="Raiker - Solicitud de descuentos", lifespan=lifespan)
+app = FastAPI(title="Plataforma Raiker", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=[o for o in os.getenv("CORS_ORIGINS", "*").split(",") if o],
                    allow_methods=["*"], allow_headers=["*"])
 for r in (routers_auth.router, routers_admin.router, routers_solicitudes.router, routers_ventas.router, routers_reportes.router, routers_ecommerce.router, routers_rentabilidad.router, routers_pendientes.router):

@@ -243,7 +243,7 @@ class MargenIn(BaseModel):
 
 
 @router.get("/admin/margenes")
-async def margenes(_=Depends(usuario_actual), db: AsyncSession = Depends(get_db)):
+async def margenes(_=Depends(admin), db: AsyncSession = Depends(get_db)):
     grupos = [r[0] for r in (await db.execute(select(Producto.grupo).distinct().order_by(Producto.grupo))).all()]
     fams = [{"grupo": g, "familia": f} for g, f in
             (await db.execute(select(Producto.grupo, Producto.familia).distinct().order_by(Producto.grupo, Producto.familia))).all()]
