@@ -140,3 +140,47 @@ class Bitacora(Base):
     usuario: Mapped[str] = mapped_column(String(120))
     accion: Mapped[str] = mapped_column(String(40))
     detalle: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class Almacen(Base):
+    """Maestro de almacenes/sucursales (tabla foranea ALMACENES del modelo): codigo SAP -> nombre correcto, supervisor, etc."""
+    __tablename__ = "almacenes"
+    codigo: Mapped[str] = mapped_column(String(40), primary_key=True)
+    nombre: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    ciudad: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    estado: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    supervisor: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    estatus: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    tipo: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    clasificacion: Mapped[str | None] = mapped_column(String(40), nullable=True)
+
+
+class VentaLinea(Base):
+    """Linea de factura del reporte de ventas de SAP (Consulta1). Se reemplaza por documento (DocEntry + serie)."""
+    __tablename__ = "ventas_lineas"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    fecha: Mapped[date] = mapped_column(Date, index=True)
+    almacen: Mapped[str] = mapped_column(String(40), index=True)
+    serie: Mapped[str] = mapped_column(String(40))
+    doc_entry: Mapped[int] = mapped_column(Integer)
+    cod_fact: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    cod_cliente: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    cliente: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    vendedor: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
+    cod_articulo: Mapped[str | None] = mapped_column(String(60), nullable=True, index=True)
+    descripcion: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    fabricante: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    grupo: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    tipo_producto: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    maquinaria: Mapped[str | None] = mapped_column(String(1), nullable=True)
+    refaccion: Mapped[str | None] = mapped_column(String(1), nullable=True)
+    oferta: Mapped[str | None] = mapped_column(String(1), nullable=True)
+    ciudad: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    estado: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    dias_credito: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cantidad: Mapped[float] = mapped_column(Numeric(14, 3))
+    precio_total: Mapped[float] = mapped_column(Numeric(16, 4))      # venta de la linea, sin IVA
+    precio_descuento: Mapped[float | None] = mapped_column(Numeric(16, 4), nullable=True)
+    precio_unitario: Mapped[float | None] = mapped_column(Numeric(16, 4), nullable=True)
+    cargado_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    cargado_por: Mapped[str | None] = mapped_column(String(60), nullable=True)
