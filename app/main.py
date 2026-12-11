@@ -8,7 +8,7 @@ from .database import engine, Base, AsyncSessionLocal
 from .models import Usuario, Sucursal, Producto
 from .seguridad import hash_pw
 from .servicios import vencer
-from . import routers_auth, routers_admin, routers_solicitudes, routers_ventas
+from . import routers_auth, routers_admin, routers_solicitudes, routers_ventas, routers_reportes
 
 SUCURSALES = ["ACAYUCAN", "APIZACO", "ATLIXCO", "BOCA", "BOTICARIA", "BOULEVARD", "CANCUN", "CARDEL", "CARDENAS",
  "CBA. AVENIDA", "CBA. ESQUINA", "CD. ISLA", "COATZA", "COSAMALOAPAN", "DIAZ MIRON", "EMILIANO ZAPATA", "GUADALAJARA",
@@ -92,7 +92,7 @@ async def lifespan(app):
 app = FastAPI(title="Raiker - Solicitud de descuentos", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=[o for o in os.getenv("CORS_ORIGINS", "*").split(",") if o],
                    allow_methods=["*"], allow_headers=["*"])
-for r in (routers_auth.router, routers_admin.router, routers_solicitudes.router, routers_ventas.router):
+for r in (routers_auth.router, routers_admin.router, routers_solicitudes.router, routers_ventas.router, routers_reportes.router):
     app.include_router(r)
 
 

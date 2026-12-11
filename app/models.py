@@ -3,7 +3,7 @@ from sqlalchemy import (Integer, String, Text, Numeric, Boolean, DateTime, Date,
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from .database import Base
 
-ROLES = ("admin", "sucursal", "gerente", "encargado", "consulta")
+ROLES = ("admin", "sucursal", "gerente", "encargado", "consulta", "director_general", "director_comercial", "supervisor")
 ESTADOS = ("guardada", "rechazada", "autorizada", "aplicada", "vencida")
 
 
