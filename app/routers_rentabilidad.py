@@ -13,12 +13,12 @@ from .routers_ventas import norm
 router = APIRouter(prefix="/api/rentabilidad", tags=["rentabilidad"])
 VER_RENT = ("admin", "consulta", "director_general", "director_comercial")
 
-# Mismos 4 cuadrantes y nombres que el forecast, con ejes de Raiker: utilidad bruta (top 25 %) contra margen (>= margen total).
+# Mismos cuadrantes y nombres del demo: utilidad bruta (top 25 %, los valores iguales al corte cuentan como altos) contra margen (>= margen total).
 GRUPOS = {
-    "estrella": ("Estrellas", "Alta utilidad, alto margen", "No deben faltar: prioridad en stock de seguridad y en compras urgentes."),
-    "volumen": ("Volumen", "Alta utilidad, bajo margen", "Sostienen la operación: mantener disponibles y revisar precio, costo o proveedor."),
-    "joya": ("Joyas", "Baja utilidad, alto margen", "Oportunidad: impulsar su venta con las tiendas y el e-commerce; stock moderado."),
-    "revisar": ("Por revisar", "Baja utilidad, bajo margen", "Candidatos a manejar bajo pedido, liquidar o salir del catálogo."),
+    "estrella": ("Estrellas de utilidad", "Alta utilidad · Alto margen", "Proteger disponibilidad y priorizar la venta."),
+    "ancla": ("Anclas de utilidad", "Alta utilidad · Bajo margen", "Proteger precio y revisar costo antes de descontar."),
+    "oportunidad": ("Oportunidades de margen", "Baja utilidad · Alto margen", "Probar visibilidad, paquetes y apoyo de ventas."),
+    "revisar": ("Para revisar", "Baja utilidad · Bajo margen", "Revisar demanda, stock y rol en el surtido."),
 }
 
 
@@ -74,7 +74,7 @@ async def rentabilidad(desde: str = "", hasta: str = "", categoria: str = "", gr
     corte_vol = utils[int((len(utils) - 1) * 0.75)] if utils else 0  # alta utilidad = cuartil superior
     for r in costeados:
         alto_v, alto_m = r["utilidad"] >= corte_vol, r["margen"] >= margen_tot
-        r["grupo_rent"] = "estrella" if alto_v and alto_m else "volumen" if alto_v else "joya" if alto_m else "revisar"
+        r["grupo_rent"] = "estrella" if alto_v and alto_m else "ancla" if alto_v else "oportunidad" if alto_m else "revisar"
     cats = defaultdict(int)
     for r in costeados:
         cats[r["categoria"]] += 1
@@ -92,12 +92,12 @@ async def rentabilidad(desde: str = "", hasta: str = "", categoria: str = "", gr
     if costeados:
         e = por["estrella"]
         L.append(f"{e['skus']} {'estrella deja' if e['skus'] == 1 else 'estrellas dejan'} el {e['participacion_utilidad'] or 0:.0f} % de la utilidad bruta (utilidad de ${corte_vol:,.0f} o más por SKU y margen de {margen_tot:.0f} % o más).")
-        v = por["volumen"]
+        v = por["ancla"]
         if v["skus"]:
-            L.append(f"{v['skus']} SKU de volumen mueven {v['participacion']:.0f} % de la venta con margen de {v['margen']:.0f} %: cuidar precio, costo y descuentos.")
-        j = por["joya"]
+            L.append(f"{v['skus']} {'ancla deja' if v['skus'] == 1 else 'anclas dejan'} utilidad alta con margen de {v['margen']:.0f} % ({v['participacion']:.0f} % de la venta): cuidar precio y revisar costo antes de descontar.")
+        j = por["oportunidad"]
         if j["skus"]:
-            L.append(f"{j['skus']} {'joya' if j['skus'] == 1 else 'joyas'} con buen margen pero poca utilidad ({j['participacion']:.0f} % de la venta): oportunidad para impulsarlas en tienda.")
+            L.append(f"{j['skus']} {'oportunidad' if j['skus'] == 1 else 'oportunidades'} de margen: buen margen pero poca utilidad ({j['participacion']:.0f} % de la venta); probar visibilidad, paquetes y apoyo de ventas.")
         rv = por["revisar"]
         if rv["skus"]:
             L.append(f"{rv['skus']} SKU con poca utilidad y poco margen suman {rv['participacion']:.0f} % de la venta: revisar si conviene manejarlos bajo pedido.")
