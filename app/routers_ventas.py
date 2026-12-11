@@ -6,7 +6,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import select, delete, func, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 from .database import get_db
-from .models import Usuario, Almacen, VentaLinea, Presupuesto, MetaVendedor
+from .models import Usuario, Almacen, VentaLinea, Presupuesto, MetaVendedor, VentaHistorica
 from .seguridad import usuario_actual, exigir
 
 router = APIRouter(prefix="/api/ventas", tags=["ventas"])
@@ -283,6 +283,28 @@ async def importar_base(archivo: UploadFile = File(...), u=Depends(admin), db: A
         await db.execute(delete(MetaVendedor))
         db.add_all([MetaVendedor(vendedor=v, mes=m, monto=x) for (v, m), x in vistos.items()])
         res["metas"] = {"filas": len(vistos), "vendedores": len({v for v, _ in vistos}), "invalidas": malos}
+    h = next((v for k, v in libro.items() if k.startswith("copia de presupuesto 2025") or k.startswith("presupuesto 2025")), None)
+    if h:
+        MESES = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
+        cab = {norm(c): j for j, c in enumerate(h[0]) if c not in (None, "")}
+        cols_mes = {MESES.index(k) + 1: j for k, j in cab.items() if k in MESES}
+        if len(cols_mes) < 12:
+            raise HTTPException(422, "La hoja de 2025 debe traer los 12 meses en la primera fila")
+        sub = {j: norm(c) for j, c in enumerate(h[1])} if len(h) > 1 else {}
+        vistos, tiendas = {}, 0
+        for f in h[2:]:
+            nom = txt(f[0] if f else None, 80)
+            if not nom or norm(nom).startswith("total"):
+                continue
+            tiendas += 1
+            for mm, j in cols_mes.items():
+                col = next((jj for jj in range(j, j + 6) if sub.get(jj, "").startswith("monto 25")), j + 2)
+                v = num(f[col] if col < len(f) else None)
+                if v is not None:
+                    vistos[(nom, date(2025, mm, 1))] = v
+        await db.execute(delete(VentaHistorica))
+        db.add_all([VentaHistorica(sucursal=s_, mes=m_, monto=v) for (s_, m_), v in vistos.items()])
+        res["historial_2025"] = {"tiendas": tiendas, "filas": len(vistos), "total": round(sum(vistos.values()), 2)}
     if not res:
         raise HTTPException(422, "No encontre hojas conocidas. Deben llamarse: SUCURSALES Y ALMACENES, PRESUPUESTO, VENTAS OFFLINE")
     await db.commit()
@@ -290,7 +312,7 @@ async def importar_base(archivo: UploadFile = File(...), u=Depends(admin), db: A
     if "presupuesto" in res:
         sin = sorted({s for (s,) in (await db.execute(select(func.distinct(Presupuesto.sucursal)))).all()} - nombres)
         res["presupuesto"]["sin_almacen"] = sin
-    res["hojas_ignoradas"] = sorted(set(libro) - {"sucursales y almacenes", "almacenes", "presupuesto", "ventas offline", "metas offline", "metas"})
+    res["hojas_ignoradas"] = sorted(k for k in libro if k not in {"sucursales y almacenes", "almacenes", "presupuesto", "ventas offline", "metas offline", "metas"} and not k.startswith(("copia de presupuesto 2025", "presupuesto 2025")))
     return res
 
 

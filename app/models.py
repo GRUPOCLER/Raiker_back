@@ -3,7 +3,7 @@ from sqlalchemy import (Integer, String, Text, Numeric, Boolean, DateTime, Date,
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from .database import Base
 
-ROLES = ("admin", "sucursal", "gerente", "encargado", "consulta", "director_general", "director_comercial", "supervisor")
+ROLES = ("admin", "sucursal", "gerente", "encargado", "consulta", "director_general", "director_comercial", "supervisor", "ecommerce")
 ESTADOS = ("guardada", "rechazada", "autorizada", "aplicada", "vencida")
 
 
@@ -202,5 +202,15 @@ class MetaVendedor(Base):
     __table_args__ = (UniqueConstraint("vendedor", "mes"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     vendedor: Mapped[str] = mapped_column(String(40), index=True)
+    mes: Mapped[date] = mapped_column(Date, index=True)
+    monto: Mapped[float] = mapped_column(Numeric(16, 2))
+
+
+class VentaHistorica(Base):
+    """Venta mensual por sucursal de periodos sin detalle de lineas (hoja 'PRESUPUESTO 2025 VS 2026 TIENDA', columna MONTO 25)."""
+    __tablename__ = "ventas_historicas"
+    __table_args__ = (UniqueConstraint("sucursal", "mes"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    sucursal: Mapped[str] = mapped_column(String(80), index=True)
     mes: Mapped[date] = mapped_column(Date, index=True)
     monto: Mapped[float] = mapped_column(Numeric(16, 2))
