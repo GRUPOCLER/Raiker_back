@@ -13,11 +13,12 @@ from .routers_ventas import norm
 router = APIRouter(prefix="/api/rentabilidad", tags=["rentabilidad"])
 VER_RENT = ("admin", "consulta", "director_general", "director_comercial")
 
+# Mismos 4 cuadrantes y nombres que el forecast, con ejes de Raiker: utilidad bruta (top 25 %) contra margen (>= margen total).
 GRUPOS = {
-    "estrella": ("Estrellas de utilidad", "Alta utilidad · Alto margen", "Proteger disponibilidad y priorizar su venta."),
-    "ancla": ("Anclas de utilidad", "Alta utilidad · Margen bajo", "Cuidar el precio y revisar el costo antes de dar descuento."),
-    "oportunidad": ("Oportunidades de margen", "Baja utilidad · Alto margen", "Probar visibilidad, paquetes y apoyo de venta."),
-    "revisar": ("Para revisar", "Baja utilidad · Margen bajo", "Revisar demanda, inventario y papel dentro del surtido."),
+    "estrella": ("Estrellas", "Alta utilidad, alto margen", "No deben faltar: prioridad en stock de seguridad y en compras urgentes."),
+    "volumen": ("Volumen", "Alta utilidad, bajo margen", "Sostienen la operación: mantener disponibles y revisar precio, costo o proveedor."),
+    "joya": ("Joyas", "Baja utilidad, alto margen", "Oportunidad: impulsar su venta con las tiendas y el e-commerce; stock moderado."),
+    "revisar": ("Por revisar", "Baja utilidad, bajo margen", "Candidatos a manejar bajo pedido, liquidar o salir del catálogo."),
 }
 
 
@@ -70,11 +71,10 @@ async def rentabilidad(desde: str = "", hasta: str = "", categoria: str = "", gr
     tot_neto, tot_util = sum(r["neto"] for r in costeados), sum(r["utilidad"] for r in costeados)
     margen_tot = tot_util / tot_neto * 100 if tot_neto else None
     utils = sorted(r["utilidad"] for r in costeados)
-    corte_util = utils[int(len(utils) * 0.75)] if utils else None  # cuarto superior de utilidad = "alta utilidad"
+    corte_vol = utils[int((len(utils) - 1) * 0.75)] if utils else 0  # alta utilidad = cuartil superior
     for r in costeados:
-        alta_u = r["utilidad"] >= corte_util
-        alto_m = r["margen"] >= margen_tot
-        r["grupo_rent"] = "estrella" if alta_u and alto_m else "ancla" if alta_u else "oportunidad" if alto_m else "revisar"
+        alto_v, alto_m = r["utilidad"] >= corte_vol, r["margen"] >= margen_tot
+        r["grupo_rent"] = "estrella" if alto_v and alto_m else "volumen" if alto_v else "joya" if alto_m else "revisar"
     cats = defaultdict(int)
     for r in costeados:
         cats[r["categoria"]] += 1
@@ -84,15 +84,31 @@ async def rentabilidad(desde: str = "", hasta: str = "", categoria: str = "", gr
     for k, (nom, sub, accion) in GRUPOS.items():
         g = [r for r in costeados if r["grupo_rent"] == k and (not categoria or r["categoria"] == categoria)]
         n_, c_, u_, t_ = sum(r["neto"] for r in g), sum(r["cogs"] for r in g), sum(r["utilidad"] for r in g), sum(r["tickets"] for r in g)
-        resumen.append({"clave": k, "nombre": nom, "criterio": sub, "accion": accion, "skus": len(g), "neto": round(n_, 2), "participacion": round(n_ / tot_neto * 100, 1) if tot_neto else None,
+        resumen.append({"clave": k, "nombre": nom, "criterio": sub, "accion": accion, "skus": len(g), "piezas": round(sum(r["piezas"] for r in g), 1), "neto": round(n_, 2), "participacion": round(n_ / tot_neto * 100, 1) if tot_neto else None,
                         "cogs": round(c_, 2), "tickets": t_, "venta_por_ticket": round(n_ / t_, 2) if t_ else None, "utilidad": round(u_, 2),
                         "participacion_utilidad": round(u_ / tot_util * 100, 1) if tot_util else None, "margen": round(u_ / n_ * 100, 1) if n_ else None})
+    por = {g["clave"]: g for g in resumen}
+    L = []
+    if costeados:
+        e = por["estrella"]
+        L.append(f"{e['skus']} {'estrella deja' if e['skus'] == 1 else 'estrellas dejan'} el {e['participacion_utilidad'] or 0:.0f} % de la utilidad bruta (utilidad de ${corte_vol:,.0f} o más por SKU y margen de {margen_tot:.0f} % o más).")
+        v = por["volumen"]
+        if v["skus"]:
+            L.append(f"{v['skus']} SKU de volumen mueven {v['participacion']:.0f} % de la venta con margen de {v['margen']:.0f} %: cuidar precio, costo y descuentos.")
+        j = por["joya"]
+        if j["skus"]:
+            L.append(f"{j['skus']} {'joya' if j['skus'] == 1 else 'joyas'} con buen margen pero poca utilidad ({j['participacion']:.0f} % de la venta): oportunidad para impulsarlas en tienda.")
+        rv = por["revisar"]
+        if rv["skus"]:
+            L.append(f"{rv['skus']} SKU con poca utilidad y poco margen suman {rv['participacion']:.0f} % de la venta: revisar si conviene manejarlos bajo pedido.")
+    if sin_costo:
+        L.append(f"{len(sin_costo)} SKU con venta no tienen costo y no se pudieron clasificar.")
     top = sorted(filtradas, key=lambda r: -r["utilidad"])[:300]
     return {"vacio": False, "desde": d0.isoformat()[:7], "hasta": d1.isoformat()[:7], "corte": ult.isoformat(), "categoria_origen": "clasificación cargada" if (await db.execute(select(func.count()).select_from(SkuInfo).where(SkuInfo.categoria.is_not(None)))).scalar_one() else "grupo de SAP",
-            "resumen": resumen, "total": {"skus": len(costeados), "neto": round(tot_neto, 2), "cogs": round(tot_neto - tot_util, 2), "utilidad": round(tot_util, 2), "margen": round(margen_tot, 1) if margen_tot is not None else None},
-            "umbrales": {"utilidad": round(corte_util, 2) if corte_util is not None else None, "margen": round(margen_tot, 1) if margen_tot is not None else None},
+            "lecturas": L, "resumen": resumen, "total": {"skus": len(costeados), "neto": round(tot_neto, 2), "cogs": round(tot_neto - tot_util, 2), "utilidad": round(tot_util, 2), "margen": round(margen_tot, 1) if margen_tot is not None else None},
+            "umbrales": {"utilidad": round(corte_vol, 2), "margen": round(margen_tot, 1) if margen_tot is not None else None},
             "categorias": sorted(({"nombre": k, "skus": v} for k, v in cats.items()), key=lambda x: -x["skus"]),
             "sin_costo": {"skus": len(sin_costo), "neto": round(sum(r["neto"] for r in sin_costo), 2), "ejemplos": [{"sku": r["sku"], "descripcion": r["descripcion"], "neto": round(r["neto"], 2)} for r in sorted(sin_costo, key=lambda r: -r["neto"])[:8]]},
-            "filas": [{"sku": r["sku"], "descripcion": r["descripcion"], "categoria": r["categoria"], "neto": round(r["neto"], 2), "cogs": round(r["cogs"], 2), "tickets": r["tickets"],
+            "filas": [{"sku": r["sku"], "descripcion": r["descripcion"], "categoria": r["categoria"], "neto": round(r["neto"], 2), "cogs": round(r["cogs"], 2), "piezas": round(r["piezas"], 1), "tickets": r["tickets"],
                        "venta_por_ticket": round(r["neto"] / r["tickets"], 2) if r["tickets"] else None, "utilidad": round(r["utilidad"], 2), "margen": round(r["margen"], 1), "grupo": r["grupo_rent"]} for r in top],
             "n_filas": len(filtradas)}
