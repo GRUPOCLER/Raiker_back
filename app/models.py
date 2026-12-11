@@ -184,3 +184,23 @@ class VentaLinea(Base):
     precio_unitario: Mapped[float | None] = mapped_column(Numeric(16, 4), nullable=True)
     cargado_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     cargado_por: Mapped[str | None] = mapped_column(String(60), nullable=True)
+
+
+class Presupuesto(Base):
+    """Presupuesto mensual por sucursal (hoja PRESUPUESTO). `sucursal` = Nombre de almacen del maestro."""
+    __tablename__ = "presupuestos"
+    __table_args__ = (UniqueConstraint("sucursal", "mes"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    sucursal: Mapped[str] = mapped_column(String(80), index=True)
+    mes: Mapped[date] = mapped_column(Date, index=True)  # primer dia del mes
+    monto: Mapped[float] = mapped_column(Numeric(16, 2))
+
+
+class MetaVendedor(Base):
+    """Meta mensual por vendedor (hoja VENTAS OFFLINE)."""
+    __tablename__ = "metas_vendedor"
+    __table_args__ = (UniqueConstraint("vendedor", "mes"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    vendedor: Mapped[str] = mapped_column(String(40), index=True)
+    mes: Mapped[date] = mapped_column(Date, index=True)
+    monto: Mapped[float] = mapped_column(Numeric(16, 2))

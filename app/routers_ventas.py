@@ -6,7 +6,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import select, delete, func, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 from .database import get_db
-from .models import Usuario, Almacen, VentaLinea
+from .models import Usuario, Almacen, VentaLinea, Presupuesto, MetaVendedor
 from .seguridad import usuario_actual, exigir
 
 router = APIRouter(prefix="/api/ventas", tags=["ventas"])
@@ -62,6 +62,19 @@ async def leer_xlsx(archivo: UploadFile):
         from openpyxl import load_workbook
         ws = load_workbook(io.BytesIO(raw), read_only=True, data_only=True).worksheets[0]
         return [list(r) for r in ws.iter_rows(values_only=True)]
+    except Exception:
+        raise HTTPException(400, "No pude abrir el archivo; verifica que sea un .xlsx valido")
+
+
+async def leer_libro(archivo: UploadFile):
+    """Todas las hojas: {nombre_normalizado: filas}."""
+    if not (archivo.filename or "").lower().endswith((".xlsx", ".xlsm")):
+        raise HTTPException(400, "Sube el libro de Excel (.xlsx) con las hojas de la base")
+    raw = await archivo.read()
+    try:
+        from openpyxl import load_workbook
+        wb = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+        return {norm(ws.title): [list(r) for r in ws.iter_rows(values_only=True)] for ws in wb.worksheets}
     except Exception:
         raise HTTPException(400, "No pude abrir el archivo; verifica que sea un .xlsx valido")
 
@@ -168,23 +181,26 @@ async def almacenes(u=Depends(admin), db: AsyncSession = Depends(get_db)):
             "sin_maestro": sorted(usados - cods)}
 
 
-@router.post("/almacenes/importar")
-async def importar_almacenes(archivo: UploadFile = File(...), u=Depends(admin), db: AsyncSession = Depends(get_db)):
-    """Tabla ALMACENES del modelo: crea o actualiza por codigo (ALMACEN). Columnas reconocidas: ALMACEN, Nombre de almacen, CIUDAD, ESTADO, SUPERVISOR, ESTATUS, TIPO DE ALMACEN, CLASIFICACION."""
-    filas = await leer_xlsx(archivo)
+def aplicar_almacenes(db, filas, existentes: dict):
     i0, cols = encabezado(filas, "almacen")
     if i0 is None:
         raise HTTPException(422, "No encontre la columna ALMACEN en el encabezado")
-    pick = lambda f, *ns: next((txt(f[cols[n]]) for n in ns if n in cols and cols[n] < len(f) and f[cols[n]] not in (None, "")), None)
+
+    def pick(f, *ns):
+        for n in ns:
+            if n in cols and cols[n] < len(f) and f[cols[n]] not in (None, ""):
+                v = txt(f[cols[n]])
+                return None if v and v.upper() in ("N/A", "NA", "#N/A") else v
+        return None
     creados = actualizados = 0
     for f in filas[i0 + 1:]:
         cod = pick(f, "almacen")
         if not cod:
             continue
         cod = cod[:40]
-        a = await db.get(Almacen, cod)
+        a = existentes.get(cod)
         if not a:
-            a = Almacen(codigo=cod)
+            a = existentes[cod] = Almacen(codigo=cod)
             db.add(a)
             creados += 1
         else:
@@ -196,8 +212,86 @@ async def importar_almacenes(archivo: UploadFile = File(...), u=Depends(admin), 
         a.estatus = pick(f, "estatus")
         a.tipo = pick(f, "tipo de almacen", "tipo")
         a.clasificacion = pick(f, "clasificacion")
+    return creados, actualizados
+
+
+@router.post("/almacenes/importar")
+async def importar_almacenes(archivo: UploadFile = File(...), u=Depends(admin), db: AsyncSession = Depends(get_db)):
+    """Tabla ALMACENES sola (primera hoja): crea o actualiza por codigo (ALMACEN)."""
+    ex = {a.codigo: a for a in (await db.execute(select(Almacen))).scalars()}
+    c, a = aplicar_almacenes(db, await leer_xlsx(archivo), ex)
     await db.commit()
-    return {"creados": creados, "actualizados": actualizados}
+    return {"creados": c, "actualizados": a}
+
+
+def mes_de(v):
+    d = fecha_de(v)
+    return d.replace(day=1) if d else None
+
+
+def hoja(libro, *nombres):
+    return next((libro[n] for n in nombres if n in libro), None)
+
+
+@router.post("/base/importar")
+async def importar_base(archivo: UploadFile = File(...), u=Depends(admin), db: AsyncSession = Depends(get_db)):
+    """Libro de la base (DATOS SUCURSALES): hojas 'SUCURSALES Y ALMACENES', 'PRESUPUESTO' y 'VENTAS OFFLINE'.
+    Cada hoja que venga reemplaza lo anterior (almacenes se actualizan por codigo). Las demas hojas se ignoran."""
+    libro = await leer_libro(archivo)
+    res = {}
+    h = hoja(libro, "sucursales y almacenes", "almacenes")
+    if h:
+        ex = {a.codigo: a for a in (await db.execute(select(Almacen))).scalars()}
+        c, a = aplicar_almacenes(db, h, ex)
+        res["almacenes"] = {"creados": c, "actualizados": a}
+    h = hoja(libro, "presupuesto")
+    if h:
+        i0, cols = encabezado(h, "sucursal")
+        if i0 is None or "presupuesto" not in cols or "mes" not in cols:
+            raise HTTPException(422, "La hoja PRESUPUESTO debe traer SUCURSAL, PRESUPUESTO y MES")
+        vistos, omit, malos = {}, 0, 0
+        for f in h[i0 + 1:]:
+            g = lambda k: f[cols[k]] if k in cols and cols[k] < len(f) else None
+            suc, mes, monto = txt(g("sucursal"), 80), mes_de(g("mes")), num(g("presupuesto"))
+            if not suc:
+                continue
+            if norm(g("existe")) in ("no existe", "#n/a"):
+                omit += 1
+                continue
+            if not mes or monto is None:
+                malos += 1
+                continue
+            vistos[(suc, mes)] = monto
+        await db.execute(delete(Presupuesto))
+        db.add_all([Presupuesto(sucursal=s, mes=m, monto=v) for (s, m), v in vistos.items()])
+        res["presupuesto"] = {"filas": len(vistos), "omitidas_no_existe": omit, "invalidas": malos,
+                              "desde": min(m for _, m in vistos).isoformat() if vistos else None, "hasta": max(m for _, m in vistos).isoformat() if vistos else None}
+    h = hoja(libro, "ventas offline", "metas offline", "metas")
+    if h:
+        i0, cols = encabezado(h, "vendedor")
+        if i0 is None or "meta" not in cols or "mes" not in cols:
+            raise HTTPException(422, "La hoja VENTAS OFFLINE debe traer Vendedor, Mes y Meta")
+        vistos, malos = {}, 0
+        for f in h[i0 + 1:]:
+            vend, mes, monto = txt(f[cols["vendedor"]] if cols["vendedor"] < len(f) else None, 40), mes_de(f[cols["mes"]] if cols["mes"] < len(f) else None), num(f[cols["meta"]] if cols["meta"] < len(f) else None)
+            if not vend:
+                continue
+            if not mes or monto is None:
+                malos += 1
+                continue
+            vistos[(vend, mes)] = monto
+        await db.execute(delete(MetaVendedor))
+        db.add_all([MetaVendedor(vendedor=v, mes=m, monto=x) for (v, m), x in vistos.items()])
+        res["metas"] = {"filas": len(vistos), "vendedores": len({v for v, _ in vistos}), "invalidas": malos}
+    if not res:
+        raise HTTPException(422, "No encontre hojas conocidas. Deben llamarse: SUCURSALES Y ALMACENES, PRESUPUESTO, VENTAS OFFLINE")
+    await db.commit()
+    nombres = {n for (n,) in (await db.execute(select(Almacen.nombre))).all() if n}
+    if "presupuesto" in res:
+        sin = sorted({s for (s,) in (await db.execute(select(func.distinct(Presupuesto.sucursal)))).all()} - nombres)
+        res["presupuesto"]["sin_almacen"] = sin
+    res["hojas_ignoradas"] = sorted(set(libro) - {"sucursales y almacenes", "almacenes", "presupuesto", "ventas offline", "metas offline", "metas"})
+    return res
 
 
 @router.get("/plantilla-almacenes")
